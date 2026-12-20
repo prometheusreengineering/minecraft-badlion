@@ -9,6 +9,7 @@
 equipped.txt
 settings/
 catalog.json
+fullcatalog.json
 real_latest.json
 _unlock.log
 _hook.log

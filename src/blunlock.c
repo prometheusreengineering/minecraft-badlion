@@ -22,9 +22,11 @@ static fn_s_t  o_getStore=NULL, o_webperm=NULL;
 static volatile long g_upd=0;
 
 static CRITICAL_SECTION g_lock;
-static char *g_catalog = NULL;            /* full catalog JSON (getStoreItems / file) */
+static char *g_catalog = NULL;            /* live store catalog JSON (getStoreItems / file) */
 static char *g_real    = NULL;            /* real owned list JSON (getAvailableCosmetics) */
+static char *g_full    = NULL;            /* full local render catalog, API-shaped (fullcatalog.json) */
 typedef struct { int id; char type[32]; } equip_t;
+typedef struct { int id; char type[40]; } emit_t;   /* (id,type) already emitted, for dedup */
 static equip_t *g_equip = NULL; static int g_equip_n=0, g_equip_cap=0;
 
 /* saved cosmetic settings (full updateCosmetic args), to replay after login */
@@ -85,6 +87,9 @@ static void settings_load(void){
 /* ---------------- catalog / real caching ---------------- */
 static int looks_ok(const char *s){ return s && strstr(s,"\"cosmetics\"") && !strstr(s,"\"error\""); }
 static void load_catalog_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\catalog.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<16*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_catalog);g_catalog=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
+/* full local render catalog, built offline from the game's own blc/cosmetics/cosmetics.json
+ * (all items the client has models/textures for, not just the purchasable API subset). */
+static void load_full_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\fullcatalog.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<32*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_full);g_full=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
 static void cache_catalog(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_catalog);g_catalog=c;}LeaveCriticalSection(&g_lock);}
 static void cache_real(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_real);g_real=c;}LeaveCriticalSection(&g_lock);
     /* also dump the raw real owned list, to inspect how configured items come back */
@@ -177,50 +182,58 @@ static size_t put_object(char*out,size_t oi,const char*arr,size_t ostart,size_t 
 }
 
 /* build the merged getAvailableCosmetics response. caller holds g_lock. */
+/* emit [ostart,oend) from src with the usual equip/one-active-per-type/settings
+ * logic, and record its (id,type). helper for the three JSON-array passes. */
+static size_t emit_from(char*out,size_t oi,const char*src,size_t os,size_t oe,
+                        int*first,char activated[][32],int*nact,
+                        emit_t**emit,int*emn,int*emcap){
+    int id=obj_id(src,os,oe); char tp[64]; obj_type(src,os,oe,tp,sizeof(tp));
+    int act=0; char*gd=NULL;
+    if(equip_has(id,tp)){ gd=setting_extra_for(id,tp);
+        int seen=0,t; for(t=0;t<*nact;t++) if(!strcmp(activated[t],tp)){seen=1;break;}
+        if(!seen){ act=1; if(tp[0]&&*nact<128){ strncpy(activated[*nact],tp,31); activated[*nact][31]=0; (*nact)++; } } }
+    if(!*first) out[oi++]=','; *first=0;
+    oi=put_object(out,oi,src,os,oe,act,gd); free(gd);
+    if(*emn==*emcap){ *emcap=*emcap?*emcap*2:1024; *emit=(emit_t*)realloc(*emit,sizeof(emit_t)*(size_t)*emcap); }
+    (*emit)[*emn].id=id; strncpy((*emit)[*emn].type,tp,39); (*emit)[*emn].type[39]=0; (*emn)++;
+    return oi;
+}
+static int emit_has(emit_t*emit,int emn,int id,const char*tp){ int i; for(i=0;i<emn;i++) if(emit[i].id==id && !strcmp(emit[i].type,tp)) return 1; return 0; }
+
 static char* build_merged_locked(void){
-    if(!g_catalog) return NULL;
-    size_t cl=strlen(g_catalog), rl=g_real?strlen(g_real):0;
-    char*out=(char*)malloc(cl+rl+(size_t)g_equip_n*800+(size_t)g_set_n*1400+256); if(!out)return NULL;
+    if(!g_catalog && !g_full) return NULL;
+    size_t cl=g_catalog?strlen(g_catalog):0, rl=g_real?strlen(g_real):0, fl=g_full?strlen(g_full):0;
+    char*out=(char*)malloc(cl+rl+fl+(size_t)g_equip_n*800+(size_t)g_set_n*1400+4096); if(!out)return NULL;
     size_t oi=0; const char*HDR="{\"cosmetics\":["; memcpy(out,HDR,strlen(HDR)); oi=strlen(HDR);
     int first=1;
     int *catids=NULL,catn=0,catcap=0;
     char activated[128][32]; int nact=0;      /* types already given an active item */
+    emit_t *emit=NULL; int emn=0,emcap=0;      /* (id,type) emitted so far, for full-catalog dedup */
     size_t cs,ce;
-    if(find_cosmetics_array(g_catalog,&cs,&ce)){
+    /* 1. live store catalog */
+    if(g_catalog && find_cosmetics_array(g_catalog,&cs,&ce)){
         size_t pos=cs,os,oe;
         while(next_object(g_catalog,ce,&pos,&os,&oe)){
             int id=obj_id(g_catalog,os,oe);
             if(catn==catcap){catcap=catcap?catcap*2:512;catids=(int*)realloc(catids,sizeof(int)*catcap);} catids[catn++]=id;
-            char tp[64]; obj_type(g_catalog,os,oe,tp,sizeof(tp));
-            int act=0; char*gd=NULL;
-            if(equip_has(id,tp)){ gd=setting_extra_for(id,tp);
-                int seen=0,t; for(t=0;t<nact;t++) if(!strcmp(activated[t],tp)){seen=1;break;}
-                if(!seen){ act=1; if(tp[0]&&nact<128){ strncpy(activated[nact],tp,31); activated[nact][31]=0; nact++; } } }
-            if(!first) out[oi++]=','; first=0;
-            oi=put_object(out,oi,g_catalog,os,oe,act,gd); free(gd);
+            oi=emit_from(out,oi,g_catalog,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
         }
     }
+    /* 2. genuinely-owned items not in the store (dedup by id, as before) */
     if(g_real && find_cosmetics_array(g_real,&cs,&ce)){
         size_t pos=cs,os,oe;
         while(next_object(g_real,ce,&pos,&os,&oe)){
             int id=obj_id(g_real,os,oe);
             int dup=0,i; for(i=0;i<catn;i++) if(catids[i]==id){dup=1;break;}
             if(dup) continue;
-            char tp[64]; obj_type(g_real,os,oe,tp,sizeof(tp));
-            int act=0; char*gd=NULL;
-            if(equip_has(id,tp)){ gd=setting_extra_for(id,tp);
-                int seen=0,t; for(t=0;t<nact;t++) if(!strcmp(activated[t],tp)){seen=1;break;}
-                if(!seen){ act=1; if(tp[0]&&nact<128){ strncpy(activated[nact],tp,31); activated[nact][31]=0; nact++; } } }
-            if(!first) out[oi++]=','; first=0;
-            oi=put_object(out,oi,g_real,os,oe,act,gd); free(gd);
+            oi=emit_from(out,oi,g_real,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
         }
     }
     free(catids);
-    /* inject synthetic INSIDER_* items (e.g. nametag border/message/icon). These
-     * are Premium+ features the server never lists in the catalog or owned list,
-     * so they render only if we add them here. Data comes from the saved
-     * updateCosmetic args: type + extra_data -> globalData, active:true. The
-     * renderer (aBT) reads these per player from the owned list via fromGlobalData. */
+    /* 3. synthetic INSIDER_* items (nametag border/message/icon). Premium+ features
+     * the server never lists, rendered from saved updateCosmetic settings:
+     * type + extra_data -> globalData, active:true. Emitted before the full-catalog
+     * pass so the full catalog's non-active placeholder (same id,type) is skipped. */
     {
         int si;
         for(si=0; si<g_set_n; si++){
@@ -235,8 +248,22 @@ static char* build_merged_locked(void){
                 "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},\"active\":true,\"globalData\":%s,\"sourceData\":{\"source\":\"BLD3\"}}",
                 id, tp, extra);
             free(extra);
+            if(emn==emcap){emcap=emcap?emcap*2:1024;emit=(emit_t*)realloc(emit,sizeof(emit_t)*(size_t)emcap);} emit[emn].id=id; strncpy(emit[emn].type,tp,39); emit[emn].type[39]=0; emn++;
         }
     }
+    /* 4. full local render catalog: every item the client can draw but the server
+     * never sent (premium cloaks, glowing eyes, all nametag icons, ...), deduped by
+     * (id,type) against everything above. Equip/settings handled as usual, so these
+     * become equippable and persist. Local only; visible to this player. */
+    if(g_full && find_cosmetics_array(g_full,&cs,&ce)){
+        size_t pos=cs,os,oe;
+        while(next_object(g_full,ce,&pos,&os,&oe)){
+            int id=obj_id(g_full,os,oe); char tp[64]; obj_type(g_full,os,oe,tp,sizeof(tp));
+            if(emit_has(emit,emn,id,tp)) continue;
+            oi=emit_from(out,oi,g_full,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
+        }
+    }
+    free(emit);
     out[oi++]=']'; out[oi++]='}'; out[oi]=0;
     return out;
 }
@@ -345,8 +372,8 @@ static void JNICALL OnBind(jvmtiEnv*jvmti,JNIEnv*jni,jthread t,jmethodID m,void*
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*vm,char*options,void*reserved){
     (void)reserved; (void)vm; strncpy(g_dir,(options&&options[0])?options:"C:\\badlion-probe",sizeof(g_dir)-1); CreateDirectoryA(g_dir,NULL);
     InitializeCriticalSection(&g_lock);
-    load_catalog_file(); equip_load(); settings_load();
-    { char b[160]; snprintf(b,sizeof(b),"unlock agent loaded (catalog %s, %d equipped, %d settings restored)", g_catalog?"preloaded":"none", g_equip_n, g_set_n); logmsg(b); }
+    load_catalog_file(); load_full_file(); equip_load(); settings_load();
+    { char b[192]; snprintf(b,sizeof(b),"unlock agent loaded (catalog %s, full-catalog %s, %d equipped, %d settings restored)", g_catalog?"preloaded":"none", g_full?"loaded":"none", g_equip_n, g_set_n); logmsg(b); }
     if((*vm)->GetEnv(vm,(void**)&g_jvmti,JVMTI_VERSION_1_2)!=JNI_OK||!g_jvmti){logmsg("GetEnv failed");return JNI_OK;}
     jvmtiCapabilities c; memset(&c,0,sizeof(c)); c.can_generate_native_method_bind_events=1;
     if((*g_jvmti)->AddCapabilities(g_jvmti,&c)!=JVMTI_ERROR_NONE){logmsg("AddCaps failed");return JNI_OK;}
