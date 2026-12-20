@@ -34,12 +34,18 @@ static void w4(FILE*f,unsigned v){fputc((v>>24)&0xff,f);fputc((v>>16)&0xff,f);fp
 static void wstr(FILE*f,const char*s){unsigned n=s?(unsigned)strlen(s):0;w2(f,n);if(n)fwrite(s,1,n,f);}
 
 static void dump_class(jvmtiEnv *jvmti, JNIEnv *jni, jclass klass, const char *sig) {
-    /* file name from signature  Lnet/badlion/foo/Bar;  ->  net.badlion.foo.Bar.dump */
-    char mangled[512]; size_t i=0; const char *p = sig+1;        /* skip leading L */
-    for (; p[i+ (size_t)0] && p[i]!=';' && i<sizeof(mangled)-1; i++) {
-        char c=p[i]; mangled[i]=(c=='/'||c=='$')?'.':c;
+    /* file name from signature  Lnet/badlion/foo/Bar;  ->  net.badlion.foo.Bar.dump
+     * The filesystem is case-insensitive, so names differing only in case (aET vs
+     * aEt) collide and one is lost. Append '_' after every uppercase letter: the
+     * underscore positions encode which letters were uppercase, so every case
+     * variant maps to a distinct lowercased filename. Read it back by that name. */
+    char mangled[512]; size_t oi=0; const char *p = sig+1;        /* skip leading L */
+    for (size_t i=0; p[i] && p[i]!=';' && oi<sizeof(mangled)-2; i++) {
+        char c=p[i];
+        if(c=='/'||c=='$'){ mangled[oi++]='.'; }
+        else { mangled[oi++]=c; if(c>='A'&&c<='Z') mangled[oi++]='_'; }
     }
-    mangled[i]=0;
+    mangled[oi]=0;
     char fname[MAX_PATH]; snprintf(fname,sizeof(fname),"%s\\%s.dump",g_dir,mangled);
     FILE *f = fopen(fname,"wb"); if(!f) return;
 
