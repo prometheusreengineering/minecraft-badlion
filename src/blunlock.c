@@ -180,7 +180,7 @@ static size_t put_object(char*out,size_t oi,const char*arr,size_t ostart,size_t 
 static char* build_merged_locked(void){
     if(!g_catalog) return NULL;
     size_t cl=strlen(g_catalog), rl=g_real?strlen(g_real):0;
-    char*out=(char*)malloc(cl+rl+(size_t)g_equip_n*800+256); if(!out)return NULL;
+    char*out=(char*)malloc(cl+rl+(size_t)g_equip_n*800+(size_t)g_set_n*1400+256); if(!out)return NULL;
     size_t oi=0; const char*HDR="{\"cosmetics\":["; memcpy(out,HDR,strlen(HDR)); oi=strlen(HDR);
     int first=1;
     int *catids=NULL,catn=0,catcap=0;
@@ -216,6 +216,27 @@ static char* build_merged_locked(void){
         }
     }
     free(catids);
+    /* inject synthetic INSIDER_* items (e.g. nametag border/message/icon). These
+     * are Premium+ features the server never lists in the catalog or owned list,
+     * so they render only if we add them here. Data comes from the saved
+     * updateCosmetic args: type + extra_data -> globalData, active:true. The
+     * renderer (aBT) reads these per player from the owned list via fromGlobalData. */
+    {
+        int si;
+        for(si=0; si<g_set_n; si++){
+            const char*arg=g_set[si]; if(!arg) continue;
+            char tp[64]={0}; const char*t=strstr(arg,"\"type\"");
+            if(t){ t=strchr(t,':'); if(t){ t++; while(*t==' '||*t=='"')t++; size_t j=0; while(*t&&*t!='"'&&j<sizeof(tp)-1)tp[j++]=*t++; tp[j]=0; } }
+            if(strncmp(tp,"INSIDER_",8)!=0) continue;
+            int id=-1; const char*c=strstr(arg,"\"cosmetic\""); if(c){ c+=10; while(*c==':'||*c==' ')c++; id=atoi(c); }
+            char*extra=extract_extra(arg); if(!extra) continue;
+            if(!first) out[oi++]=','; first=0;
+            oi += (size_t)sprintf(out+oi,
+                "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},\"active\":true,\"globalData\":%s,\"sourceData\":{\"source\":\"BLD3\"}}",
+                id, tp, extra);
+            free(extra);
+        }
+    }
     out[oi++]=']'; out[oi++]='}'; out[oi]=0;
     return out;
 }
