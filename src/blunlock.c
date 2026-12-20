@@ -61,23 +61,29 @@ static void equip_load(void){
 }
 
 /* ---------------- cosmetic-settings persistence (updateCosmetic args) ---------------- */
-/* key = "id_<N>" when cosmetic>=0, else "type_<TYPE>" (type-level setting) */
+/* key = "id_<N>__<TYPE>" when cosmetic>=0, else "type_<TYPE>" (cosmetic:-1, the
+ * open editor). The type MUST be part of the id key: cosmeticIds repeat across
+ * types (id 1 is both INSIDER_NAMETAG_ICON and INSIDER_NAMETAG_BORDER), so an
+ * id-only key let one type's settings overwrite another's. */
 static void settings_key(const char*arg,char*out,size_t osz){
     out[0]=0; const char*c=strstr(arg,"\"cosmetic\""); int id=-99;
     if(c){ c+=10; while(*c&&(*c==':'||*c==' '))c++; id=atoi(c); }
-    if(id>=0){ snprintf(out,osz,"id_%d",id); return; }
-    const char*t=strstr(arg,"\"type\""); if(t){ t=strchr(t,':'); if(t){ t++; while(*t&&(*t==' '||*t=='"'))t++; char tp[64]; size_t i=0; while(*t&&*t!='"'&&i<sizeof(tp)-1)tp[i++]=*t++; tp[i]=0; snprintf(out,osz,"type_%s",tp); return; } }
+    char tp[64]={0}; const char*t=strstr(arg,"\"type\""); if(t){ t=strchr(t,':'); if(t){ t++; while(*t&&(*t==' '||*t=='"'))t++; size_t i=0; while(*t&&*t!='"'&&i<sizeof(tp)-1)tp[i++]=*t++; tp[i]=0; } }
+    if(id>=0){ snprintf(out,osz,"id_%d__%s",id,tp[0]?tp:"X"); return; }
+    if(tp[0]){ snprintf(out,osz,"type_%s",tp); return; }
     snprintf(out,osz,"unknown");
 }
 static void set_mem_put(const char*arg){      /* replace by key, else add (caller holds lock) */
-    char k[80]; settings_key(arg,k,sizeof(k)); int i;
-    for(i=0;i<g_set_n;i++){ char ek[80]; settings_key(g_set[i],ek,sizeof(ek)); if(!strcmp(ek,k)){ free(g_set[i]); g_set[i]=_strdup(arg); return; } }
+    char k[96]; settings_key(arg,k,sizeof(k)); int i;
+    for(i=0;i<g_set_n;i++){ char ek[96]; settings_key(g_set[i],ek,sizeof(ek)); if(!strcmp(ek,k)){ free(g_set[i]); g_set[i]=_strdup(arg); return; } }
     if(g_set_n==g_set_cap){g_set_cap=g_set_cap?g_set_cap*2:16;g_set=(char**)realloc(g_set,sizeof(char*)*g_set_cap);} g_set[g_set_n++]=_strdup(arg);
 }
 static void settings_save(const char*arg){
-    char k[80]; settings_key(arg,k,sizeof(k));
+    char k[96]; settings_key(arg,k,sizeof(k));
     char dir[MAX_PATH]; snprintf(dir,sizeof(dir),"%s\\settings",g_dir); CreateDirectoryA(dir,NULL);
     char p[MAX_PATH]; snprintf(p,sizeof(p),"%s\\%s.json",dir,k); FILE*f=fopen(p,"wb"); if(f){fputs(arg,f);fclose(f);}
+    /* drop the legacy id-only file (pre type-keying), so an old collision clears */
+    { const char*c=strstr(arg,"\"cosmetic\""); if(c){ c+=10; while(*c==':'||*c==' ')c++; int id=atoi(c); if(id>=0){ char lp[MAX_PATH]; snprintf(lp,sizeof(lp),"%s\\id_%d.json",dir,id); remove(lp); } } }
     EnterCriticalSection(&g_lock); set_mem_put(arg); LeaveCriticalSection(&g_lock);
 }
 static void settings_load(void){
@@ -146,9 +152,9 @@ static char* extract_extra(const char*arg){
  * Merge both so every field (colour, location, ...) is restored, with the
  * id-keyed values taking precedence on a conflict. */
 static char* setting_extra_for(int id,const char*type){
-    char idk[32],tpk[80]; snprintf(idk,sizeof(idk),"id_%d",id); snprintf(tpk,sizeof(tpk),"type_%s",type);
+    char idk[96],tpk[96]; snprintf(idk,sizeof(idk),"id_%d__%s",id,type?type:""); snprintf(tpk,sizeof(tpk),"type_%s",type?type:"");
     int i; char*idm=NULL,*tpm=NULL;
-    for(i=0;i<g_set_n;i++){ char k[80]; settings_key(g_set[i],k,sizeof(k)); if(!strcmp(k,idk))idm=g_set[i]; else if(!strcmp(k,tpk))tpm=g_set[i]; }
+    for(i=0;i<g_set_n;i++){ char k[96]; settings_key(g_set[i],k,sizeof(k)); if(!strcmp(k,idk))idm=g_set[i]; else if(!strcmp(k,tpk))tpm=g_set[i]; }
     char*ia=idm?extract_extra(idm):NULL;   /* high precedence (last) */
     char*ta=tpm?extract_extra(tpm):NULL;   /* low precedence (first) */
     if(!ia && !ta) return NULL;
@@ -362,11 +368,16 @@ static jstring JNICALL h_disable(JNIEnv*e,jobject s,jstring a){(void)s;
         (*e)->ReleaseStringUTFChars(e,a,c);} }
     logmsg("disableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
 static void bulk_apply(JNIEnv*e,jstring a,int add){if(!a)return;const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(!c)return;logarg(add?"enableBulk":"disableBulk",c);const char*p=c;while((p=strstr(p,"\"cosmeticId\""))){p+=12;while(*p&&(*p==':'||*p==' '||*p=='"'))p++;int id=atoi(p);if(add)equip_add(id,NULL);else equip_remove(id,NULL);}(*e)->ReleaseStringUTFChars(e,a,c);}
-/* updateCosmetic: persist the settings (keyed by id/type) then pass through so it applies now */
+/* updateCosmetic: persist the settings (keyed by (id,type)) and return success
+ * locally. We must NOT pass it through: the server rejects premium cosmetic
+ * updates (we aren't really premium), which pops "Failed to update..." / the
+ * rate-limit warning and makes the client revert the change. Returning success
+ * (like enable/disable) lets the client apply it live; our injection into
+ * getAvailableCosmetics restores it on relaunch. */
 static jstring JNICALL h_update(JNIEnv*e,jobject s,jstring a){
-    (void)g_upd;
-    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("updateCosmetic",c); settings_save(c); logmsg("updateCosmetic -> settings saved"); (*e)->ReleaseStringUTFChars(e,a,c);} }
-    return o_update?o_update(e,s,a):(*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");
+    (void)g_upd;(void)s;
+    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("updateCosmetic",c); settings_save(c); logmsg("updateCosmetic -> settings saved (local)"); (*e)->ReleaseStringUTFChars(e,a,c);} }
+    return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");
 }
 /* look up a cosmeticId's type from the catalog/real JSON */
 static int catalog_type_of(int id,char*out,size_t osz){
