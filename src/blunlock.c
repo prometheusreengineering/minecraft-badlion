@@ -225,6 +225,31 @@ static int parse_first_id(const char*s){ if(!s)return -1; const char*p=strstr(s,
 
 /* ---------------- hooks ---------------- */
 static jstring JNICALL h_getStore(JNIEnv*e,jobject s){ jstring r=o_getStore?o_getStore(e,s):NULL; if(r){const char*c=(*e)->GetStringUTFChars(e,r,NULL);if(c){cache_catalog(c);(*e)->ReleaseStringUTFChars(e,r,c);}} return r; }
+/* Directly flip Premium+ on the live Wrapper: set the premium field and add the
+ * "insider"/"premiumplus" permissions to the permissions list (what aFY's menu
+ * and other gates read via getPermissions().contains(...)). Robust to bF's async
+ * permission worker. `w` is the Wrapper instance. */
+static void grant_premium(JNIEnv*e,jobject w){
+    if(!w) return;
+    jclass cls=(*e)->GetObjectClass(e,w); if(!cls) return;
+    jfieldID pf=(*e)->GetFieldID(e,cls,"premium","Z"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
+    if(pf)(*e)->SetBooleanField(e,w,pf,JNI_TRUE);
+    jfieldID lf=(*e)->GetFieldID(e,cls,"permissions","Ljava/util/List;"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
+    if(!lf){ (*e)->DeleteLocalRef(e,cls); return; }
+    jobject list=(*e)->GetObjectField(e,w,lf);
+    if(list){
+        jclass lc=(*e)->FindClass(e,"java/util/List");
+        jmethodID mHas=(*e)->GetMethodID(e,lc,"contains","(Ljava/lang/Object;)Z");
+        jmethodID mAdd=(*e)->GetMethodID(e,lc,"add","(Ljava/lang/Object;)Z");
+        jmethodID mSize=(*e)->GetMethodID(e,lc,"size","()I");
+        const char*perms[2]={"insider","premiumplus"}; int i;
+        for(i=0;i<2;i++){ jstring js=(*e)->NewStringUTF(e,perms[i]); if(js){ if(!(*e)->CallBooleanMethod(e,list,mHas,js)) (*e)->CallBooleanMethod(e,list,mAdd,js); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e); (*e)->DeleteLocalRef(e,js);} }
+        jint sz=(*e)->CallIntMethod(e,list,mSize); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
+        char b[64]; snprintf(b,sizeof(b),"premium: granted (permissions size=%d)",(int)sz); logmsg(b);
+        (*e)->DeleteLocalRef(e,list); (*e)->DeleteLocalRef(e,lc);
+    } else logmsg("premium: permissions list is null");
+    (*e)->DeleteLocalRef(e,cls);
+}
 /* getWebPermissions: grant Premium+ by adding the "insider" and "premiumplus"
  * permissions to whatever the server returns, and set the premium field. */
 static jstring JNICALL h_webperm(JNIEnv*e,jobject s){
@@ -244,6 +269,7 @@ static jstring JNICALL h_webperm(JNIEnv*e,jobject s){
     jstring js=(*e)->NewStringUTF(e,out); free(out); logmsg("getWebPermissions -> premium+"); return js;
 }
 static jstring JNICALL h_getAvail(JNIEnv*e,jobject self,jstring a){
+    grant_premium(e,self);                /* keep Premium+ status flipped */
     /* refresh real owned list (preserves genuinely-owned items) */
     if(o_getAvail){ jstring rv=o_getAvail(e,self,a); if(rv){const char*c=(*e)->GetStringUTFChars(e,rv,NULL);if(c){cache_real(c);(*e)->ReleaseStringUTFChars(e,rv,c);}} }
     /* ensure catalog present */
