@@ -16,12 +16,21 @@ unknown enum could make the game reject the whole getAvailableCosmetics parse.
 Unverified types (BOOTS, NOSE, BELT, PROJECTILE, ARM_BAND, PLAYER_PET) are
 skipped until confirmed.
 
+Two files are written next to each other:
+  - fullcatalog.json : getAvailableCosmetics shape (what the player "owns").
+  - fullstore.json   : getStoreItems shape. The client only applies a
+    cosmetic's stored settings (colour, nametag, ...) for items it has
+    REGISTERED from getStoreItems; items that appear only in
+    getAvailableCosmetics render but keep default settings. So the same
+    items must be injected into getStoreItems too.
+
 Usage:
   # extract the list from a data jar first, e.g.:
   #   jar xf dataN.jar blc/cosmetics/cosmetics.json   (or unzip -j)
   python build_fullcatalog.py <cosmetics.json> <out fullcatalog.json>
+  # fullstore.json is written alongside the out path.
 """
-import json, sys
+import json, sys, os
 
 # Types returned by the live API, or referenced as net.badlion.a.aMD constants
 # in the nametag renderer (aBT). Everything here is known-good.
@@ -39,7 +48,8 @@ def main():
     src, out = sys.argv[1], sys.argv[2]
     d = json.load(open(src, encoding="utf-8", errors="replace"))
     rc = d["registeredCosmetics"]
-    items, skipped = [], {}
+    items, store, skipped = [], [], {}
+    pid = 900000  # synthetic product_id base, above Badlion's real range
     for t, lst in rc.items():
         if not isinstance(lst, list):
             continue
@@ -54,9 +64,22 @@ def main():
                 "cosmeticId": cid, "cosmeticType": t, "cosmeticData": {},
                 "active": False, "globalData": {}, "sourceData": {"source": "BLD3"},
             })
+            # store shape: what getStoreItems returns, so the client registers it
+            # and will apply this cosmetic's saved settings.
+            store.append({
+                "cosmeticId": cid, "cosmeticType": t,
+                "cosmeticData": {"hot_cosmetic": False},
+                "product_id": pid, "name": c.get("name") or ("%s %d" % (t, cid)),
+                "price": 0, "category": t.lower(),
+            })
+            pid += 1
     open(out, "w", encoding="utf-8").write(
         json.dumps({"cosmetics": items}, separators=(",", ":")))
+    store_path = os.path.join(os.path.dirname(out), "fullstore.json")
+    open(store_path, "w", encoding="utf-8").write(
+        json.dumps({"cosmetics": store, "latestProductIds": []}, separators=(",", ":")))
     print("wrote %d items -> %s" % (len(items), out))
+    print("wrote %d items -> %s" % (len(store), store_path))
     print("types:", ", ".join(sorted({i["cosmeticType"] for i in items})))
     if skipped:
         print("skipped unverified types:", skipped)

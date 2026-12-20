@@ -25,6 +25,7 @@ static CRITICAL_SECTION g_lock;
 static char *g_catalog = NULL;            /* live store catalog JSON (getStoreItems / file) */
 static char *g_real    = NULL;            /* real owned list JSON (getAvailableCosmetics) */
 static char *g_full    = NULL;            /* full local render catalog, API-shaped (fullcatalog.json) */
+static char *g_fullstore = NULL;          /* full local catalog, store-shaped (fullstore.json) */
 typedef struct { int id; char type[32]; } equip_t;
 typedef struct { int id; char type[40]; } emit_t;   /* (id,type) already emitted, for dedup */
 static equip_t *g_equip = NULL; static int g_equip_n=0, g_equip_cap=0;
@@ -102,6 +103,7 @@ static void load_catalog_file(void){char path[MAX_PATH];snprintf(path,sizeof(pat
 /* full local render catalog, built offline from the game's own blc/cosmetics/cosmetics.json
  * (all items the client has models/textures for, not just the purchasable API subset). */
 static void load_full_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\fullcatalog.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<32*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_full);g_full=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
+static void load_fullstore_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\fullstore.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<32*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_fullstore);g_fullstore=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
 static void cache_catalog(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_catalog);g_catalog=c;}LeaveCriticalSection(&g_lock);}
 static void cache_real(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_real);g_real=c;}LeaveCriticalSection(&g_lock);
     /* also dump the raw real owned list, to inspect how configured items come back */
@@ -300,7 +302,45 @@ static char* build_merged_locked(void){
 static int parse_first_id(const char*s){ if(!s)return -1; const char*p=strstr(s,"\"cosmeticId\""); if(!p)return -1; p+=12; while(*p&&(*p==':'||*p==' '||*p=='"'))p++; return atoi(p); }
 
 /* ---------------- hooks ---------------- */
-static jstring JNICALL h_getStore(JNIEnv*e,jobject s){ jstring r=o_getStore?o_getStore(e,s):NULL; if(r){const char*c=(*e)->GetStringUTFChars(e,r,NULL);if(c){cache_catalog(c);(*e)->ReleaseStringUTFChars(e,r,c);}} return r; }
+/* append the full local store (fullstore.json) to a getStoreItems response,
+ * deduped by (id,type). The client only applies a cosmetic's saved settings for
+ * items it registered from getStoreItems; registering all of them is what makes
+ * colour / nametag / eyes settings persist for the injected catalog, the same
+ * way they already do for real store items. latestProductIds is preserved. */
+static char* build_store_merged(const char*orig){
+    if(!orig||!g_fullstore) return NULL;
+    size_t cs,ce; if(!find_cosmetics_array(orig,&cs,&ce)) return NULL;
+    size_t ol=strlen(orig), fsl=strlen(g_fullstore);
+    char*out=(char*)malloc(ol+fsl+4096); if(!out) return NULL;
+    emit_t*have=NULL; int hn=0,hcap=0;
+    { size_t pos=cs,os,oe; while(next_object(orig,ce,&pos,&os,&oe)){ int id=obj_id(orig,os,oe); char tp[64]; obj_type(orig,os,oe,tp,sizeof(tp)); if(hn==hcap){hcap=hcap?hcap*2:512;have=(emit_t*)realloc(have,sizeof(emit_t)*(size_t)hcap);} have[hn].id=id; strncpy(have[hn].type,tp,39); have[hn].type[39]=0; hn++; } }
+    size_t oi=ce; memcpy(out,orig,ce);       /* everything up to the array's closing ] */
+    int wrote = (hn>0);
+    size_t fcs,fce;
+    if(find_cosmetics_array(g_fullstore,&fcs,&fce)){
+        size_t pos=fcs,os,oe;
+        while(next_object(g_fullstore,fce,&pos,&os,&oe)){
+            int id=obj_id(g_fullstore,os,oe); char tp[64]; obj_type(g_fullstore,os,oe,tp,sizeof(tp));
+            if(emit_has(have,hn,id,tp)) continue;
+            if(wrote) out[oi++]=','; wrote=1;
+            size_t len=oe-os; memcpy(out+oi,g_fullstore+os,len); oi+=len;
+        }
+    }
+    memcpy(out+oi,orig+ce,ol-ce); oi+=ol-ce; out[oi]=0;   /* "],...latestProductIds...}" */
+    free(have);
+    return out;
+}
+static jstring JNICALL h_getStore(JNIEnv*e,jobject s){
+    jstring r=o_getStore?o_getStore(e,s):NULL;
+    if(r){ const char*c=(*e)->GetStringUTFChars(e,r,NULL);
+        if(c){ cache_catalog(c);
+            EnterCriticalSection(&g_lock); char*merged=build_store_merged(c); LeaveCriticalSection(&g_lock);
+            if(merged){ jstring out=(*e)->NewStringUTF(e,merged); free(merged); (*e)->ReleaseStringUTFChars(e,r,c); logmsg("getStoreItems -> merged full store"); return out; }
+            (*e)->ReleaseStringUTFChars(e,r,c);
+        }
+    }
+    return r;
+}
 /* Directly flip Premium+ on the live Wrapper: set the premium field and add the
  * "insider"/"premiumplus" permissions to the permissions list (what aFY's menu
  * and other gates read via getPermissions().contains(...)). Robust to bF's async
@@ -413,8 +453,8 @@ static void JNICALL OnBind(jvmtiEnv*jvmti,JNIEnv*jni,jthread t,jmethodID m,void*
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*vm,char*options,void*reserved){
     (void)reserved; (void)vm; strncpy(g_dir,(options&&options[0])?options:"C:\\badlion-probe",sizeof(g_dir)-1); CreateDirectoryA(g_dir,NULL);
     InitializeCriticalSection(&g_lock);
-    load_catalog_file(); load_full_file(); equip_load(); settings_load();
-    { char b[192]; snprintf(b,sizeof(b),"unlock agent loaded (catalog %s, full-catalog %s, %d equipped, %d settings restored)", g_catalog?"preloaded":"none", g_full?"loaded":"none", g_equip_n, g_set_n); logmsg(b); }
+    load_catalog_file(); load_full_file(); load_fullstore_file(); equip_load(); settings_load();
+    { char b[224]; snprintf(b,sizeof(b),"unlock agent loaded (catalog %s, full-catalog %s, full-store %s, %d equipped, %d settings restored)", g_catalog?"preloaded":"none", g_full?"loaded":"none", g_fullstore?"loaded":"none", g_equip_n, g_set_n); logmsg(b); }
     if((*vm)->GetEnv(vm,(void**)&g_jvmti,JVMTI_VERSION_1_2)!=JNI_OK||!g_jvmti){logmsg("GetEnv failed");return JNI_OK;}
     jvmtiCapabilities c; memset(&c,0,sizeof(c)); c.can_generate_native_method_bind_events=1;
     if((*g_jvmti)->AddCapabilities(g_jvmti,&c)!=JVMTI_ERROR_NONE){logmsg("AddCaps failed");return JNI_OK;}
