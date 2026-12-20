@@ -33,6 +33,9 @@ static equip_t *g_equip = NULL; static int g_equip_n=0, g_equip_cap=0;
 static char **g_set = NULL; static int g_set_n=0, g_set_cap=0;
 
 static void logmsg(const char*s){char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\_unlock.log",g_dir);FILE*f=fopen(p,"a");if(f){fprintf(f,"%s\n",s);fclose(f);}}
+/* diagnostic: log a hook's raw argument (args are small JSON), so unexpected
+ * payload shapes (e.g. a disable with no cosmeticId, or a colour write) surface. */
+static void logarg(const char*tag,const char*arg){char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\_unlock.log",g_dir);FILE*f=fopen(p,"a");if(f){fprintf(f,"%s ARG: %.900s\n",tag,arg?arg:"(null)");fclose(f);}}
 
 static int catalog_type_of(int id,char*out,size_t osz);   /* fwd decl */
 
@@ -46,6 +49,9 @@ static void equip_add(int id,const char*type){ EnterCriticalSection(&g_lock);
         int ex=0,i; for(i=0;i<g_equip_n;i++) if(g_equip[i].id==id && !strcmp(g_equip[i].type,type?type:"")){ex=1;break;} if(!ex) equip_push_locked(id,type); equip_save_locked(); }
     LeaveCriticalSection(&g_lock); }
 static void equip_remove(int id,const char*type){ EnterCriticalSection(&g_lock); int i; for(i=0;i<g_equip_n;){ if(g_equip[i].id==id && (!type||!type[0]||!strcmp(g_equip[i].type,type))) g_equip[i]=g_equip[--g_equip_n]; else i++; } equip_save_locked(); LeaveCriticalSection(&g_lock); }
+/* remove every equipped entry of a type (the client disables a slot type-level:
+ * disableCosmetic sends {"cosmeticType":"MASK"} with no id). */
+static void equip_remove_type(const char*type){ if(!type||!type[0])return; EnterCriticalSection(&g_lock); int i; for(i=0;i<g_equip_n;){ if(!strcmp(g_equip[i].type,type)) g_equip[i]=g_equip[--g_equip_n]; else i++; } equip_save_locked(); LeaveCriticalSection(&g_lock); }
 static void equip_load(void){
     char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\equipped.txt",g_dir);FILE*f=fopen(p,"r");if(!f)return;
     char line[128]; while(fgets(line,sizeof(line),f)){ int id; char tp[32]={0}; int got=sscanf(line,"%d %31s",&id,tp); if(got>=1){ if(got<2){ catalog_type_of(id,tp,sizeof(tp)); }  /* migrate old id-only format */
@@ -134,12 +140,28 @@ static char* extract_extra(const char*arg){
     for(; *p; p++){ char c=*p; if(instr){ if(esc)esc=0; else if(c=='\\')esc=1; else if(c=='"')instr=0; } else { if(c=='"')instr=1; else if(c=='{')d++; else if(c=='}'){ d--; if(d==0){ p++; break; } } } }
     size_t len=(size_t)(p-v); char*out=malloc(len+1); memcpy(out,v,len); out[len]=0; return out;
 }
-/* find the saved extra_data for an item, matching by id first then by type (caller holds lock) */
+/* find the saved extra_data for an item (caller holds lock). The same equipped
+ * cosmetic is written under two keys: id_<N> (the colour picker sends a concrete
+ * id) and type_<TYPE> (the settings dialog sends cosmetic:-1 = "the open one").
+ * Merge both so every field (colour, location, ...) is restored, with the
+ * id-keyed values taking precedence on a conflict. */
 static char* setting_extra_for(int id,const char*type){
     char idk[32],tpk[80]; snprintf(idk,sizeof(idk),"id_%d",id); snprintf(tpk,sizeof(tpk),"type_%s",type);
     int i; char*idm=NULL,*tpm=NULL;
     for(i=0;i<g_set_n;i++){ char k[80]; settings_key(g_set[i],k,sizeof(k)); if(!strcmp(k,idk))idm=g_set[i]; else if(!strcmp(k,tpk))tpm=g_set[i]; }
-    char*src=idm?idm:tpm; return src?extract_extra(src):NULL;
+    char*ia=idm?extract_extra(idm):NULL;   /* high precedence (last) */
+    char*ta=tpm?extract_extra(tpm):NULL;   /* low precedence (first) */
+    if(!ia && !ta) return NULL;
+    const char*A=ta?ta:"", *B=ia?ia:"";
+    size_t la=strlen(A), lb=strlen(B);
+    const char*ai=(la>=2)?A+1:""; size_t ail=(la>=2)?la-2:0;   /* inner, braces stripped */
+    const char*bi=(lb>=2)?B+1:""; size_t bil=(lb>=2)?lb-2:0;
+    char*m=(char*)malloc(ail+bil+8); size_t oi=0; m[oi++]='{';
+    if(ail){ memcpy(m+oi,ai,ail); oi+=ail; }
+    if(ail&&bil) m[oi++]=',';
+    if(bil){ memcpy(m+oi,bi,bil); oi+=bil; }
+    m[oi++]='}'; m[oi]=0;
+    free(ia); free(ta); return m;
 }
 
 /* write object [ostart,oend) to out at oi. Strips ,?"active":bool and prepends
@@ -327,15 +349,23 @@ static jstring JNICALL h_getAvail(JNIEnv*e,jobject self,jstring a){
     if(resp){ jstring out=(*e)->NewStringUTF(e,resp); free(resp); logmsg("getAvailableCosmetics -> merged catalog (+active)"); return out; }
     return o_getAvail?o_getAvail(e,self,a):NULL;
 }
-/* read "type":"X" from an enable/disable arg */
-static void parse_type(const char*s,char*out,size_t osz){ out[0]=0; const char*t=strstr(s,"\"type\":\""); if(!t)return; t+=8; size_t i=0; while(*t&&*t!='"'&&i<osz-1)out[i++]=*t++; out[i]=0; }
-static jstring JNICALL h_enable(JNIEnv*e,jobject s,jstring a){(void)s;if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){char tp[64];parse_type(c,tp,sizeof(tp));equip_add(parse_first_id(c),tp);(*e)->ReleaseStringUTFChars(e,a,c);}}logmsg("enableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
-static jstring JNICALL h_disable(JNIEnv*e,jobject s,jstring a){(void)s;if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){char tp[64];parse_type(c,tp,sizeof(tp));equip_remove(parse_first_id(c),tp);(*e)->ReleaseStringUTFChars(e,a,c);}}logmsg("disableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
-static void bulk_apply(JNIEnv*e,jstring a,int add){if(!a)return;const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(!c)return;const char*p=c;while((p=strstr(p,"\"cosmeticId\""))){p+=12;while(*p&&(*p==':'||*p==' '||*p=='"'))p++;int id=atoi(p);if(add)equip_add(id,NULL);else equip_remove(id,NULL);}(*e)->ReleaseStringUTFChars(e,a,c);}
+/* read the type from either "cosmeticType":"X" (disable) or "type":"X" (enable) */
+static void parse_any_type(const char*s,char*out,size_t osz){ out[0]=0; const char*t=strstr(s,"\"cosmeticType\":\""); size_t skip=16; if(!t){t=strstr(s,"\"type\":\""); skip=8;} if(!t)return; t+=skip; size_t i=0; while(*t&&*t!='"'&&i<osz-1)out[i++]=*t++; out[i]=0; }
+static jstring JNICALL h_enable(JNIEnv*e,jobject s,jstring a){(void)s;if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){logarg("enableCosmetic",c);char tp[64];parse_any_type(c,tp,sizeof(tp));equip_add(parse_first_id(c),tp);(*e)->ReleaseStringUTFChars(e,a,c);}}logmsg("enableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
+/* disableCosmetic is type-level: {"cosmeticType":"MASK"} with no id. Remove every
+ * equipped item of that type (one per type, so that's the active one). If a
+ * concrete id is ever present, remove just that (id,type). */
+static jstring JNICALL h_disable(JNIEnv*e,jobject s,jstring a){(void)s;
+    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("disableCosmetic",c);
+        char tp[64]; parse_any_type(c,tp,sizeof(tp)); int id=parse_first_id(c);
+        if(id>=0) equip_remove(id,tp[0]?tp:NULL); else if(tp[0]) equip_remove_type(tp);
+        (*e)->ReleaseStringUTFChars(e,a,c);} }
+    logmsg("disableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
+static void bulk_apply(JNIEnv*e,jstring a,int add){if(!a)return;const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(!c)return;logarg(add?"enableBulk":"disableBulk",c);const char*p=c;while((p=strstr(p,"\"cosmeticId\""))){p+=12;while(*p&&(*p==':'||*p==' '||*p=='"'))p++;int id=atoi(p);if(add)equip_add(id,NULL);else equip_remove(id,NULL);}(*e)->ReleaseStringUTFChars(e,a,c);}
 /* updateCosmetic: persist the settings (keyed by id/type) then pass through so it applies now */
 static jstring JNICALL h_update(JNIEnv*e,jobject s,jstring a){
     (void)g_upd;
-    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ settings_save(c); logmsg("updateCosmetic -> settings saved"); (*e)->ReleaseStringUTFChars(e,a,c);} }
+    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("updateCosmetic",c); settings_save(c); logmsg("updateCosmetic -> settings saved"); (*e)->ReleaseStringUTFChars(e,a,c);} }
     return o_update?o_update(e,s,a):(*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");
 }
 /* look up a cosmeticId's type from the catalog/real JSON */
