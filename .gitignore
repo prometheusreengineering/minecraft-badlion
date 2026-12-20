@@ -1,0 +1,20 @@
+# build output
+*.dll
+*.lib
+*.exp
+*.obj
+*.exe
+
+# runtime state (user-specific)
+equipped.txt
+settings/
+catalog.json
+real_latest.json
+_unlock.log
+_hook.log
+_agent.log
+*.dump
+
+# python
+__pycache__/
+*.pyc
