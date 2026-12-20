@@ -18,7 +18,7 @@ static jvmtiEnv *g_jvmti = NULL;
 typedef jstring (JNICALL *fn_ss_t)(JNIEnv*, jobject, jstring);
 typedef jstring (JNICALL *fn_s_t )(JNIEnv*, jobject);
 static fn_ss_t o_getAvail=NULL, o_enable=NULL, o_disable=NULL, o_enableBulk=NULL, o_disableBulk=NULL, o_update=NULL;
-static fn_s_t  o_getStore=NULL;
+static fn_s_t  o_getStore=NULL, o_webperm=NULL;
 static volatile long g_upd=0;
 
 static CRITICAL_SECTION g_lock;
@@ -225,6 +225,24 @@ static int parse_first_id(const char*s){ if(!s)return -1; const char*p=strstr(s,
 
 /* ---------------- hooks ---------------- */
 static jstring JNICALL h_getStore(JNIEnv*e,jobject s){ jstring r=o_getStore?o_getStore(e,s):NULL; if(r){const char*c=(*e)->GetStringUTFChars(e,r,NULL);if(c){cache_catalog(c);(*e)->ReleaseStringUTFChars(e,r,c);}} return r; }
+/* getWebPermissions: grant Premium+ by adding the "insider" and "premiumplus"
+ * permissions to whatever the server returns, and set the premium field. */
+static jstring JNICALL h_webperm(JNIEnv*e,jobject s){
+    /* best-effort: flip the Wrapper.premium field so isPremium() is true too */
+    jclass cls=(*e)->GetObjectClass(e,s); if(cls){ jfieldID fid=(*e)->GetFieldID(e,cls,"premium","Z"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e); if(fid)(*e)->SetBooleanField(e,s,fid,JNI_TRUE); }
+    jstring r=o_webperm?o_webperm(e,s):NULL;
+    char*out=NULL; const char*ADD="\"insider\",\"premiumplus\"";
+    if(r){ const char*c=(*e)->GetStringUTFChars(e,r,NULL);
+        if(c){ if(strstr(c,"\"insider\"")){ out=_strdup(c); }   /* already premium */
+            else { const char*nd="\"permissions\":["; const char*p=strstr(c,nd);
+                if(p){ size_t pre=(size_t)(p-c)+strlen(nd); int empty=(c[pre]==']');
+                    out=(char*)malloc(strlen(c)+48); memcpy(out,c,pre); size_t oi=pre;
+                    memcpy(out+oi,ADD,strlen(ADD)); oi+=strlen(ADD); if(!empty)out[oi++]=',';
+                    strcpy(out+oi,c+pre); } }
+            (*e)->ReleaseStringUTFChars(e,r,c); } }
+    if(!out) out=_strdup("{\"permissions\":[\"insider\",\"premiumplus\",\"view\",\"blc4\",\"user\"]}");
+    jstring js=(*e)->NewStringUTF(e,out); free(out); logmsg("getWebPermissions -> premium+"); return js;
+}
 static jstring JNICALL h_getAvail(JNIEnv*e,jobject self,jstring a){
     /* refresh real owned list (preserves genuinely-owned items) */
     if(o_getAvail){ jstring rv=o_getAvail(e,self,a); if(rv){const char*c=(*e)->GetStringUTFChars(e,rv,NULL);if(c){cache_real(c);(*e)->ReleaseStringUTFChars(e,rv,c);}} }
@@ -264,6 +282,7 @@ static void JNICALL OnBind(jvmtiEnv*jvmti,JNIEnv*jni,jthread t,jmethodID m,void*
         int hit=1; char b[160];
         if(!strcmp(nm,"getAvailableCosmetics")){o_getAvail=(fn_ss_t)addr;*newp=(void*)&h_getAvail;}
         else if(!strcmp(nm,"getStoreItems"))     {o_getStore=(fn_s_t)addr;*newp=(void*)&h_getStore;}
+        else if(!strcmp(nm,"getWebPermissions")) {o_webperm=(fn_s_t)addr;*newp=(void*)&h_webperm;}
         else if(!strcmp(nm,"enableCosmetic"))     {o_enable=(fn_ss_t)addr;*newp=(void*)&h_enable;}
         else if(!strcmp(nm,"disableCosmetic"))    {o_disable=(fn_ss_t)addr;*newp=(void*)&h_disable;}
         else if(!strcmp(nm,"updateCosmetic"))     {o_update=(fn_ss_t)addr;*newp=(void*)&h_update;}
