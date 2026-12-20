@@ -226,7 +226,6 @@ static int parse_first_id(const char*s){ if(!s)return -1; const char*p=strstr(s,
 /* ---------------- hooks ---------------- */
 static jstring JNICALL h_getStore(JNIEnv*e,jobject s){ jstring r=o_getStore?o_getStore(e,s):NULL; if(r){const char*c=(*e)->GetStringUTFChars(e,r,NULL);if(c){cache_catalog(c);(*e)->ReleaseStringUTFChars(e,r,c);}} return r; }
 static jstring JNICALL h_getAvail(JNIEnv*e,jobject self,jstring a){
-    /* capture the Wrapper instance + start the settings-replay worker once */
     /* refresh real owned list (preserves genuinely-owned items) */
     if(o_getAvail){ jstring rv=o_getAvail(e,self,a); if(rv){const char*c=(*e)->GetStringUTFChars(e,rv,NULL);if(c){cache_real(c);(*e)->ReleaseStringUTFChars(e,rv,c);}} }
     /* ensure catalog present */
