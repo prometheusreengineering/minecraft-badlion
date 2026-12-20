@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+import sys
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 """Disassemble a BLD3 .dump: resolve the constant pool and print each method's
 bytecode with resolved invoke/field/ldc targets. Read-only analysis."""
 import sys, struct
