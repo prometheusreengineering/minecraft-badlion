@@ -2,9 +2,9 @@ name: Release
 
 # Push a tag like v1.1.0 to:
 #   1. build blunlock.dll on a Windows runner (MSVC, against a Temurin JDK's headers),
-#   2. create a GitHub release with the DLL attached and .github/release-notes/<tag>.md as its notes (GitHub's
-#      generated notes when there's no such file).
-# launch.bat takes the latest release's blunlock.dll, so the release has exactly that one asset, named blunlock.dll.
+#   2. create a GitHub release with the DLL and launch.bat attached and .github/release-notes/<tag>.md as its notes
+#      (GitHub's generated notes when there's no such file).
+# launch.bat is the self-updating launcher players download; it pulls the latest release's blunlock.dll on each launch.
 # Run again, an existing release gets the file again.
 #
 # Unlike the Mixin patches there is no Maven build or test step: this is a native agent, and in-game testing is manual.
@@ -50,7 +50,7 @@ jobs:
           notes=".github/release-notes/$GITHUB_REF_NAME.md"
           if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" blunlock.dll --clobber
+            gh release upload "$GITHUB_REF_NAME" blunlock.dll launch.bat --clobber
           else
-            gh release create "$GITHUB_REF_NAME" blunlock.dll --title "minecraft-badlion $VERSION" "$@"
+            gh release create "$GITHUB_REF_NAME" blunlock.dll launch.bat --title "minecraft-badlion $VERSION" "$@"
           fi

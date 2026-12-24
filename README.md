@@ -6,7 +6,6 @@ loader — Badlion has no mod loader, so this is a standalone native agent you l
 
 [![Download Count](https://img.shields.io/github/downloads/prometheusreengineering/minecraft-badlion/total?style=for-the-badge)](https://github.com/prometheusreengineering/minecraft-badlion/releases/)
 [![Discord](https://img.shields.io/discord/1197794960985043034?style=for-the-badge&label=Discord&color=rgb(88%2C%20101%2C%20242)%20)](https://discord.gg/BFDWmPfmXg)
-[![License](https://img.shields.io/github/license/prometheusreengineering/minecraft-badlion?style=for-the-badge)](LICENSE)
 
 ## Compatibility
 
