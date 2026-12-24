@@ -86,6 +86,9 @@ Full detail lives in the Prometheus project memory; this README is the summary.
 - Per-cosmetic settings (cloak render type/shoulders, shield position/height,
   mask/bandana position, eyes height/colour, pet data, …) persist, handled
   generically via `globalData` + `cosmeticData` injection.
+- **Every cosmetic's data dumped** to `dumps/<TYPE>/<ID>.json`, one file per
+  cosmetic (every type, not just the unlocked ones), the same way the Essential
+  patch does — handy for seeing what the client knows about each cosmetic.
 
 ## Build
 
@@ -97,12 +100,31 @@ Needs MSVC (cl.exe) and Badlion's bundled JDK 21 headers.
 
 ## Use
 
-```powershell
-./launch.ps1         # sets JAVA_TOOL_OPTIONS and starts Lunar's launcher
+Fully quit Lunar, then run:
+
+```bat
+launch.bat           :: updates the DLL, then starts Lunar's launcher
 ```
 
-Then launch Badlion from the Lunar GUI. State is written next to the DLL
-(`equipped.txt`, `settings/`, optional `catalog.json` baseline).
+`launch.bat` downloads the latest `blunlock.dll` from this repo's GitHub
+Releases, caches it, sets `JAVA_TOOL_OPTIONS`, and starts Lunar — so it
+self-updates on every launch, like the prometheus-minecraft loader. Then launch
+Badlion from the Lunar GUI. To run a locally built DLL instead (development),
+set `BLUNLOCK_DLL` to its path, which skips the download.
+
+### Where files are stored
+
+Everything the agent keeps lives in the shared Prometheus folder under
+`badlion/` — on Windows `%APPDATA%\.minecraft\prometheus\badlion`, the same base
+the other Prometheus patches use (override it with `PROMETHEUS_FOLDER`):
+
+| Path | What it holds |
+| --- | --- |
+| `badlion/equipped.txt`           | the equipped cosmetics, one active per type |
+| `badlion/settings/*.json`        | per-cosmetic saved settings, keyed by (id, type) |
+| `badlion/dumps/<TYPE>/<ID>.json` | every cosmetic the client has sent you |
+| `badlion/bin/blunlock.dll`       | the cached agent `launch.bat` downloaded |
+| `badlion/_unlock.log`            | what the agent did |
 
 ## Tools (`tools/`)
 
