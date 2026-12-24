@@ -76,11 +76,16 @@ Full detail lives in the Prometheus project memory; this README is the summary.
 
 ## Features
 
-- Unlocks the entire cosmetic catalog (every category that `getStoreItems` serves).
+- Unlocks the **full** cosmetic catalog — every cosmetic the client can render
+  (~1,470 ids), not just the purchasable subset `getStoreItems` serves (~421).
+  The agent builds this in-process from the game's own
+  `blc/cosmetics/cosmetics.json` on the first call, so there is **no offline prep
+  step** and the catalog is always current (`tools/build_fullcatalog.py` remains
+  as the offline reference).
 - Equipped cosmetics persist across restarts, one active per type.
 - Per-cosmetic settings (cloak render type/shoulders, shield position/height,
-  mask/bandana position, pet data, …) persist, handled generically via `globalData`
-  + `cosmeticData` injection.
+  mask/bandana position, eyes height/colour, pet data, …) persist, handled
+  generically via `globalData` + `cosmeticData` injection.
 
 ## Build
 
@@ -106,10 +111,14 @@ Then launch Badlion from the Lunar GUI. State is written next to the DLL
   into a self-describing `.dump` per class.
 - **`blhook2.c`** — `NativeMethodBind` capture agent: logs the inputs/outputs of
   the cosmetic native methods (how the schemas were learned).
+- **`blperm.c`** — smaller capture agent for `getWebPermissions` (how the
+  Premium+ permission format was learned).
 - **`parse_dump.py`** — parses a `.dump` (class, fields, methods, constant pool).
 - **`disasm.py`** — JVM bytecode disassembler with constant-pool resolution.
 - **`merge_mirror.py`** — Python reference for the catalog-merge / injection logic,
   used to validate the C implementation.
+- **`build_fullcatalog.py`** — offline reference for the catalog build (the agent
+  now does this in-process; the script is kept for inspection / regeneration).
 
 ## Limitations
 
