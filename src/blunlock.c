@@ -26,9 +26,13 @@
  * is no offline prep step; pre-built fullcatalog.json / fullstore.json in the
  * data dir are only a fallback.
  *
- * All state is local to this machine, under the agent's data dir (the option
- * string, default C:\badlion-probe): equipped.txt and settings\*.json (plus the
- * optional catalog.json baseline and the fallback catalogs above).
+ * All state is local to this machine, in the shared Prometheus folder's badlion
+ * subfolder -- %APPDATA%\.minecraft\prometheus\badlion by default, or
+ * <PROMETHEUS_FOLDER>\badlion, the same convention the other Prometheus patches
+ * use; an explicit -agentpath option overrides it (for development). It holds
+ * equipped.txt, settings\*.json, dumps\<TYPE>\<ID>.json (one file per cosmetic,
+ * like the Essential patch), and the optional catalog.json baseline and the
+ * fallback catalogs above.
  *
  * A note on names: the client is ProGuard-obfuscated, so where a comment names
  * a game class it uses the obfuscated name (e.g. `aBQ` = a Cosmetic object,
@@ -88,6 +92,26 @@ static int    g_set_n = 0, g_set_cap = 0;
 /* ========================================================================== */
 /*  Logging                                                                   */
 /* ========================================================================== */
+
+/* Create dir and every missing parent, like `mkdir -p`. */
+static void make_dirs(const char *dir)
+{
+    char tmp[MAX_PATH];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp))
+        return;
+    memcpy(tmp, dir, len + 1);
+    size_t i;
+    for (i = 1; i < len; i++) {
+        if (tmp[i] == '\\' || tmp[i] == '/') {
+            char sep = tmp[i];
+            tmp[i] = 0;
+            CreateDirectoryA(tmp, NULL);
+            tmp[i] = sep;
+        }
+    }
+    CreateDirectoryA(tmp, NULL);
+}
 
 static void logmsg(const char *msg)
 {
@@ -776,13 +800,66 @@ static void extract_name(const char *arr, size_t os, size_t oe, char *out, size_
     snprintf(out, out_sz, "item");
 }
 
+/* ========================================================================== */
+/*  Cosmetic dumps  (one file per cosmetic, like the Essential patch)         */
+/* ========================================================================== */
+
+/* Write one cosmetic's own JSON object verbatim to dumps\<TYPE>\<ID>.json.
+ * The catalog is rebuilt every launch, so this skips the write when the file
+ * already holds exactly that content. Returns 1 if it wrote, 0 otherwise.
+ * Mirrors minecraft-essential's dumps\<TYPE>\<ID>.json. */
+static int dump_cosmetic(const char *type, int id, const char *obj, size_t obj_len)
+{
+    if (!type || !type[0] || id < 0)
+        return 0;
+    /* type is a path component; accept only the characters Badlion's types use */
+    size_t i;
+    for (i = 0; type[i]; i++) {
+        char c = type[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return 0;
+    }
+
+    char dir[MAX_PATH], path[MAX_PATH];
+    snprintf(dir, sizeof(dir), "%s\\dumps\\%s", g_dir, type);
+    snprintf(path, sizeof(path), "%s\\%d.json", dir, id);
+
+    /* skip the write if the file is already identical */
+    FILE *r = fopen(path, "rb");
+    if (r) {
+        fseek(r, 0, SEEK_END);
+        long n = ftell(r);
+        if (n == (long)obj_len) {
+            fseek(r, 0, SEEK_SET);
+            char *old = malloc(obj_len ? obj_len : 1);
+            int same = old && fread(old, 1, obj_len, r) == obj_len &&
+                       memcmp(old, obj, obj_len) == 0;
+            free(old);
+            fclose(r);
+            if (same)
+                return 0;
+        } else {
+            fclose(r);
+        }
+    }
+
+    make_dirs(dir);
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    fwrite(obj, 1, obj_len, f);
+    fclose(f);
+    return 1;
+}
+
 /*
  * Parse the game's own blc/cosmetics/cosmetics.json -- shape
  *   {"registeredCosmetics":{"CAPE":[{cosmeticId,name,...},...],"EYES":[...],...}}
  * -- and build the two catalogs the agent needs as fresh malloc'd strings:
  *   *out_full  : getAvailableCosmetics-shaped ("own everything")
  *   *out_store : getStoreItems-shaped (so the client registers every item)
- * keeping only the safe types. This is the in-process equivalent of
+ * keeping only the safe types. Every cosmetic (safe or not) is also dumped to
+ * dumps\ as a side effect. This is the in-process equivalent of
  * tools/build_fullcatalog.py, so the player needs no offline prep.
  */
 static void build_catalogs_from_json(const char *js, char **out_full, char **out_store)
@@ -812,6 +889,7 @@ static void build_catalogs_from_json(const char *js, char **out_full, char **out
     size_t fo = (size_t)sprintf(full,  "{\"cosmetics\":[");
     size_t so = (size_t)sprintf(store, "{\"cosmetics\":[");
     int first = 1;
+    int dumped = 0;
     int product_id = 900000;   /* synthetic, above Badlion's real product-id range */
 
     /* Walk the "TYPE":[ ... ] members of the registeredCosmetics object. */
@@ -854,37 +932,52 @@ static void build_catalogs_from_json(const char *js, char **out_full, char **out
         }
         size_t aend = q;                            /* index of ']' */
 
-        if (type_is_safe(type)) {
-            /* category = type lowercased */
-            char cat[64];
-            size_t k;
-            for (k = 0; type[k] && k < sizeof(cat) - 1; k++)
-                cat[k] = (type[k] >= 'A' && type[k] <= 'Z') ? (char)(type[k] + 32) : type[k];
-            cat[k] = 0;
+        int safe = type_is_safe(type);
 
-            size_t ipos = astart + 1, ios, ioe;
-            while (next_object(js, aend, &ipos, &ios, &ioe)) {
-                int id = obj_id(js, ios, ioe);
-                if (id < 0)
-                    continue;
-                char name[256];
-                extract_name(js, ios, ioe, name, sizeof(name));
+        /* category = type lowercased (store items only) */
+        char cat[64];
+        size_t k;
+        for (k = 0; type[k] && k < sizeof(cat) - 1; k++)
+            cat[k] = (type[k] >= 'A' && type[k] <= 'Z') ? (char)(type[k] + 32) : type[k];
+        cat[k] = 0;
 
-                if (!first) { full[fo++] = ','; store[so++] = ','; }
-                first = 0;
+        size_t ipos = astart + 1, ios, ioe;
+        while (next_object(js, aend, &ipos, &ios, &ioe)) {
+            int id = obj_id(js, ios, ioe);
+            if (id < 0)
+                continue;
 
-                fo += (size_t)sprintf(full + fo,
-                    "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},"
-                    "\"active\":false,\"globalData\":{},\"sourceData\":{\"source\":\"BLD3\"}}",
-                    id, type);
-                so += (size_t)sprintf(store + so,
-                    "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{\"hot_cosmetic\":false},"
-                    "\"product_id\":%d,\"name\":\"%s\",\"price\":0,\"category\":\"%s\"}",
-                    id, type, product_id++, name, cat);
-            }
+            /* dump this cosmetic's own JSON, every type, like the Essential
+             * patch -- informational, separate from what we unlock */
+            if (dump_cosmetic(type, id, js + ios, ioe - ios))
+                dumped++;
+
+            if (!safe)
+                continue;   /* only safe types go into the injected catalogs */
+
+            char name[256];
+            extract_name(js, ios, ioe, name, sizeof(name));
+
+            if (!first) { full[fo++] = ','; store[so++] = ','; }
+            first = 0;
+
+            fo += (size_t)sprintf(full + fo,
+                "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},"
+                "\"active\":false,\"globalData\":{},\"sourceData\":{\"source\":\"BLD3\"}}",
+                id, type);
+            so += (size_t)sprintf(store + so,
+                "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{\"hot_cosmetic\":false},"
+                "\"product_id\":%d,\"name\":\"%s\",\"price\":0,\"category\":\"%s\"}",
+                id, type, product_id++, name, cat);
         }
 
         p = aend + 1;   /* past ']' */
+    }
+
+    if (dumped > 0) {
+        char b[96];
+        snprintf(b, sizeof(b), "dumps: wrote %d new or changed cosmetic(s)", dumped);
+        logmsg(b);
     }
 
     fo += (size_t)sprintf(full + fo,  "]}");
@@ -1770,12 +1863,36 @@ static void JNICALL OnBind(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
     if (sig)  (*jvmti)->Deallocate(jvmti, (unsigned char *)sig);
 }
 
+/* Resolve the agent's data dir. An explicit -agentpath option wins (development
+ * override); otherwise it is the shared Prometheus folder's badlion subfolder,
+ * the same convention the other Prometheus patches use:
+ *   <PROMETHEUS_FOLDER>\badlion   if PROMETHEUS_FOLDER is set, else
+ *   %APPDATA%\.minecraft\prometheus\badlion. */
+static void resolve_data_dir(const char *options)
+{
+    if (options && options[0]) {
+        strncpy(g_dir, options, sizeof(g_dir) - 1);
+        return;
+    }
+    const char *folder = getenv("PROMETHEUS_FOLDER");
+    if (folder && folder[0]) {
+        snprintf(g_dir, sizeof(g_dir), "%s\\badlion", folder);
+        return;
+    }
+    const char *appdata = getenv("APPDATA");
+    if (appdata && appdata[0]) {
+        snprintf(g_dir, sizeof(g_dir), "%s\\.minecraft\\prometheus\\badlion", appdata);
+        return;
+    }
+    strncpy(g_dir, "prometheus\\badlion", sizeof(g_dir) - 1);
+}
+
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved)
 {
     (void)reserved;
 
-    strncpy(g_dir, (options && options[0]) ? options : "C:\\badlion-probe", sizeof(g_dir) - 1);
-    CreateDirectoryA(g_dir, NULL);
+    resolve_data_dir(options);
+    make_dirs(g_dir);
     InitializeCriticalSection(&g_lock);
 
     /* restore saved state */
