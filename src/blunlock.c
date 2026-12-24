@@ -1,10 +1,35 @@
-/* JVMTI agent: unlock all Badlion cosmetics AND persist equipped ones.
+/*
+ * blunlock.c  --  Badlion cosmetic unlock + persistence (JVMTI native agent)
+ * ===========================================================================
  *
- * getAvailableCosmetics is replaced with a merge of the full catalog
- * (getStoreItems, all items -> all owned) and the user's real owned list
- * (deduped), with "active":true injected for the cosmeticIds we have saved as
- * equipped. enable/disable calls are recorded to equipped.txt and forced to
- * succeed. All changes are local to this JVM. */
+ * Loaded into Badlion's JVM via `-agentpath` (through JAVA_TOOL_OPTIONS). It
+ * does not touch the game's bytecode; instead it intercepts the handful of
+ * *native* methods on `net.badlion.client.Wrapper` that decide cosmetic
+ * ownership and equip state, using the JVMTI NativeMethodBind event to point
+ * each one at a replacement C function here.
+ *
+ * What it does, in one sentence per hook:
+ *   - getStoreItems        : append our full local catalog, so the client
+ *                            *registers* every cosmetic (needed for settings).
+ *   - getAvailableCosmetics: return a merged "you own everything" list, with
+ *                            the player's equipped items marked active and
+ *                            their saved settings injected.
+ *   - enable/disableCosmetic (+Bulk): record the equip change locally and
+ *                            answer success (never reaches the server).
+ *   - updateCosmetic       : save the per-cosmetic setting locally and answer
+ *                            success (passing it through makes the server
+ *                            reject it and the client revert the change).
+ *   - getWebPermissions    : add the Premium+ permission strings.
+ *
+ * All state is local to this machine, under the agent's data dir (the option
+ * string, default C:\badlion-probe): equipped.txt, settings\*.json, and the
+ * three catalog files (catalog.json, fullcatalog.json, fullstore.json).
+ *
+ * A note on names: the client is ProGuard-obfuscated, so where a comment names
+ * a game class it uses the obfuscated name (e.g. `aBQ` = a Cosmetic object,
+ * `aMD` = the cosmetic-type enum). Those are just labels from the dumps.
+ */
+
 #include <jvmti.h>
 #include <string.h>
 #include <stdio.h>
@@ -12,456 +37,1515 @@
 #include <windows.h>
 #include <process.h>
 
-static char      g_dir[MAX_PATH] = {0};
-static jvmtiEnv *g_jvmti = NULL;
+/* ========================================================================== */
+/*  Globals                                                                   */
+/* ========================================================================== */
 
-typedef jstring (JNICALL *fn_ss_t)(JNIEnv*, jobject, jstring);
-typedef jstring (JNICALL *fn_s_t )(JNIEnv*, jobject);
-static fn_ss_t o_getAvail=NULL, o_enable=NULL, o_disable=NULL, o_enableBulk=NULL, o_disableBulk=NULL, o_update=NULL;
-static fn_s_t  o_getStore=NULL, o_webperm=NULL;
-static volatile long g_upd=0;
+static char      g_dir[MAX_PATH] = {0};   /* agent data dir (the -agentpath option) */
+static jvmtiEnv *g_jvmti         = NULL;
 
+/* The original native methods, saved so we can call through where we need the
+ * real result (o_ = "original"). Two JNI signatures appear:
+ *   (String) -> String   and   () -> String                                  */
+typedef jstring (JNICALL *fn_string_to_string)(JNIEnv*, jobject, jstring);
+typedef jstring (JNICALL *fn_void_to_string)  (JNIEnv*, jobject);
+static fn_string_to_string o_getAvail = NULL, o_enable = NULL, o_disable = NULL,
+                           o_enableBulk = NULL, o_disableBulk = NULL, o_update = NULL;
+static fn_void_to_string   o_getStore = NULL, o_webperm = NULL;
+
+/* Guards every access to the catalog strings and the equipped/settings tables.
+ * Hooks can run on more than one game thread. */
 static CRITICAL_SECTION g_lock;
-static char *g_catalog = NULL;            /* live store catalog JSON (getStoreItems / file) */
-static char *g_real    = NULL;            /* real owned list JSON (getAvailableCosmetics) */
-static char *g_full    = NULL;            /* full local render catalog, API-shaped (fullcatalog.json) */
-static char *g_fullstore = NULL;          /* full local catalog, store-shaped (fullstore.json) */
+
+/* Cached catalog JSON. g_catalog/g_real come from the game at runtime; g_full
+ * and g_fullstore are loaded once from disk at startup. */
+static char *g_catalog   = NULL;   /* live store catalog (getStoreItems result) */
+static char *g_real      = NULL;   /* the player's genuinely-owned list (getAvailableCosmetics) */
+static char *g_full      = NULL;   /* full local render catalog, getAvailableCosmetics-shaped */
+static char *g_fullstore = NULL;   /* full local render catalog, getStoreItems-shaped */
+
+/* The player's equipped cosmetics, keyed by (id, type). An empty type matches
+ * any type (used by the bulk path, which carries only ids). Persisted to
+ * equipped.txt. */
 typedef struct { int id; char type[32]; } equip_t;
-typedef struct { int id; char type[40]; } emit_t;   /* (id,type) already emitted, for dedup */
-static equip_t *g_equip = NULL; static int g_equip_n=0, g_equip_cap=0;
+static equip_t *g_equip = NULL;
+static int      g_equip_n = 0, g_equip_cap = 0;
 
-/* saved cosmetic settings (full updateCosmetic args), to replay after login */
-static char **g_set = NULL; static int g_set_n=0, g_set_cap=0;
+/* (id, type) pairs already written into the response, so the full-catalog pass
+ * can skip duplicates. */
+typedef struct { int id; char type[40]; } emit_t;
 
-static void logmsg(const char*s){char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\_unlock.log",g_dir);FILE*f=fopen(p,"a");if(f){fprintf(f,"%s\n",s);fclose(f);}}
-/* diagnostic: log a hook's raw argument (args are small JSON), so unexpected
- * payload shapes (e.g. a disable with no cosmeticId, or a colour write) surface. */
-static void logarg(const char*tag,const char*arg){char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\_unlock.log",g_dir);FILE*f=fopen(p,"a");if(f){fprintf(f,"%s ARG: %.900s\n",tag,arg?arg:"(null)");fclose(f);}}
+/* The player's saved per-cosmetic settings: the raw updateCosmetic argument
+ * strings. Persisted one file per key under settings\. */
+static char **g_set = NULL;
+static int    g_set_n = 0, g_set_cap = 0;
 
-static int catalog_type_of(int id,char*out,size_t osz);   /* fwd decl */
+/* ========================================================================== */
+/*  Logging                                                                   */
+/* ========================================================================== */
 
-/* ---------------- equipped-set persistence, keyed by (id,type), one per type ---------------- */
-/* an item is equipped if its (id,type) matches; a stored empty type matches any (bulk) */
-static int equip_has(int id,const char*type){int i;for(i=0;i<g_equip_n;i++){ if(g_equip[i].id!=id) continue; if(!type||!type[0]||!g_equip[i].type[0]||!strcmp(g_equip[i].type,type)) return 1; } return 0;}
-static void equip_save_locked(void){char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\equipped.txt",g_dir);FILE*f=fopen(p,"w");if(f){int i;for(i=0;i<g_equip_n;i++)fprintf(f,"%d %s\n",g_equip[i].id,g_equip[i].type);fclose(f);}}
-static void equip_push_locked(int id,const char*type){ if(g_equip_n==g_equip_cap){g_equip_cap=g_equip_cap?g_equip_cap*2:16;g_equip=(equip_t*)realloc(g_equip,sizeof(equip_t)*g_equip_cap);} g_equip[g_equip_n].id=id; strncpy(g_equip[g_equip_n].type,type?type:"",31); g_equip[g_equip_n].type[31]=0; g_equip_n++; }
-static void equip_add(int id,const char*type){ EnterCriticalSection(&g_lock);
-    if(id>=0){ if(type&&type[0]){ int i; for(i=0;i<g_equip_n;){ if(!strcmp(g_equip[i].type,type)) g_equip[i]=g_equip[--g_equip_n]; else i++; } }  /* one per type */
-        int ex=0,i; for(i=0;i<g_equip_n;i++) if(g_equip[i].id==id && !strcmp(g_equip[i].type,type?type:"")){ex=1;break;} if(!ex) equip_push_locked(id,type); equip_save_locked(); }
-    LeaveCriticalSection(&g_lock); }
-static void equip_remove(int id,const char*type){ EnterCriticalSection(&g_lock); int i; for(i=0;i<g_equip_n;){ if(g_equip[i].id==id && (!type||!type[0]||!strcmp(g_equip[i].type,type))) g_equip[i]=g_equip[--g_equip_n]; else i++; } equip_save_locked(); LeaveCriticalSection(&g_lock); }
-/* remove every equipped entry of a type (the client disables a slot type-level:
- * disableCosmetic sends {"cosmeticType":"MASK"} with no id). */
-static void equip_remove_type(const char*type){ if(!type||!type[0])return; EnterCriticalSection(&g_lock); int i; for(i=0;i<g_equip_n;){ if(!strcmp(g_equip[i].type,type)) g_equip[i]=g_equip[--g_equip_n]; else i++; } equip_save_locked(); LeaveCriticalSection(&g_lock); }
-static void equip_load(void){
-    char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\equipped.txt",g_dir);FILE*f=fopen(p,"r");if(!f)return;
-    char line[128]; while(fgets(line,sizeof(line),f)){ int id; char tp[32]={0}; int got=sscanf(line,"%d %31s",&id,tp); if(got>=1){ if(got<2){ catalog_type_of(id,tp,sizeof(tp)); }  /* migrate old id-only format */
-        /* dedupe by type on load */ if(tp[0]){ int i; for(i=0;i<g_equip_n;){ if(!strcmp(g_equip[i].type,tp)) g_equip[i]=g_equip[--g_equip_n]; else i++; } }
-        equip_push_locked(id,tp); } }
-    fclose(f);
+static void logmsg(const char *msg)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\_unlock.log", g_dir);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
 }
 
-/* ---------------- cosmetic-settings persistence (updateCosmetic args) ---------------- */
-/* key = "id_<N>__<TYPE>" when cosmetic>=0, else "type_<TYPE>" (cosmetic:-1, the
- * open editor). The type MUST be part of the id key: cosmeticIds repeat across
- * types (id 1 is both INSIDER_NAMETAG_ICON and INSIDER_NAMETAG_BORDER), so an
- * id-only key let one type's settings overwrite another's. */
-static void settings_key(const char*arg,char*out,size_t osz){
-    out[0]=0; const char*c=strstr(arg,"\"cosmetic\""); int id=-99;
-    if(c){ c+=10; while(*c&&(*c==':'||*c==' '))c++; id=atoi(c); }
-    char tp[64]={0}; const char*t=strstr(arg,"\"type\""); if(t){ t=strchr(t,':'); if(t){ t++; while(*t&&(*t==' '||*t=='"'))t++; size_t i=0; while(*t&&*t!='"'&&i<sizeof(tp)-1)tp[i++]=*t++; tp[i]=0; } }
-    if(id>=0){ snprintf(out,osz,"id_%d__%s",id,tp[0]?tp:"X"); return; }
-    if(tp[0]){ snprintf(out,osz,"type_%s",tp); return; }
-    snprintf(out,osz,"unknown");
-}
-static void set_mem_put(const char*arg){      /* replace by key, else add (caller holds lock) */
-    char k[96]; settings_key(arg,k,sizeof(k)); int i;
-    for(i=0;i<g_set_n;i++){ char ek[96]; settings_key(g_set[i],ek,sizeof(ek)); if(!strcmp(ek,k)){ free(g_set[i]); g_set[i]=_strdup(arg); return; } }
-    if(g_set_n==g_set_cap){g_set_cap=g_set_cap?g_set_cap*2:16;g_set=(char**)realloc(g_set,sizeof(char*)*g_set_cap);} g_set[g_set_n++]=_strdup(arg);
-}
-static void settings_save(const char*arg){
-    char k[96]; settings_key(arg,k,sizeof(k));
-    char dir[MAX_PATH]; snprintf(dir,sizeof(dir),"%s\\settings",g_dir); CreateDirectoryA(dir,NULL);
-    char p[MAX_PATH]; snprintf(p,sizeof(p),"%s\\%s.json",dir,k); FILE*f=fopen(p,"wb"); if(f){fputs(arg,f);fclose(f);}
-    /* drop the legacy id-only file (pre type-keying), so an old collision clears */
-    { const char*c=strstr(arg,"\"cosmetic\""); if(c){ c+=10; while(*c==':'||*c==' ')c++; int id=atoi(c); if(id>=0){ char lp[MAX_PATH]; snprintf(lp,sizeof(lp),"%s\\id_%d.json",dir,id); remove(lp); } } }
-    EnterCriticalSection(&g_lock); set_mem_put(arg); LeaveCriticalSection(&g_lock);
-}
-static void settings_load(void){
-    char pat[MAX_PATH]; snprintf(pat,sizeof(pat),"%s\\settings\\*.json",g_dir);
-    WIN32_FIND_DATAA fd; HANDLE h=FindFirstFileA(pat,&fd);
-    if(h==INVALID_HANDLE_VALUE) return;
-    do{ char p[MAX_PATH]; snprintf(p,sizeof(p),"%s\\settings\\%s",g_dir,fd.cFileName);
-        FILE*f=fopen(p,"rb"); if(f){ fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); if(n>0&&n<1024*1024){ char*b=malloc((size_t)n+1); if(b){ size_t g=fread(b,1,(size_t)n,f); b[g]=0; EnterCriticalSection(&g_lock); set_mem_put(b); LeaveCriticalSection(&g_lock); free(b);} } fclose(f);} }
-    while(FindNextFileA(h,&fd));
-    FindClose(h);
+/* Logs a hook's raw argument (the args are small JSON blobs). Handy for seeing
+ * unexpected payload shapes, e.g. a disable with no cosmeticId. */
+static void logarg(const char *tag, const char *arg)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\_unlock.log", g_dir);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s ARG: %.900s\n", tag, arg ? arg : "(null)");
+        fclose(f);
+    }
 }
 
-/* ---------------- catalog / real caching ---------------- */
-static int looks_ok(const char *s){ return s && strstr(s,"\"cosmetics\"") && !strstr(s,"\"error\""); }
-static void load_catalog_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\catalog.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<16*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_catalog);g_catalog=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
-/* full local render catalog, built offline from the game's own blc/cosmetics/cosmetics.json
- * (all items the client has models/textures for, not just the purchasable API subset). */
-static void load_full_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\fullcatalog.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<32*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_full);g_full=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
-static void load_fullstore_file(void){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\fullstore.json",g_dir);FILE*f=fopen(path,"rb");if(!f)return;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);if(n>0&&n<32*1024*1024){char*b=malloc((size_t)n+1);if(b){size_t g=fread(b,1,(size_t)n,f);b[g]=0;EnterCriticalSection(&g_lock);free(g_fullstore);g_fullstore=b;LeaveCriticalSection(&g_lock);}}fclose(f);}
-static void cache_catalog(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_catalog);g_catalog=c;}LeaveCriticalSection(&g_lock);}
-static void cache_real(const char*s){if(!looks_ok(s))return;EnterCriticalSection(&g_lock);char*c=_strdup(s);if(c){free(g_real);g_real=c;}LeaveCriticalSection(&g_lock);
-    /* also dump the raw real owned list, to inspect how configured items come back */
-    char p[MAX_PATH];snprintf(p,sizeof(p),"%s\\real_latest.json",g_dir);FILE*f=fopen(p,"wb");if(f){fputs(s,f);fclose(f);} }
+static int catalog_type_of(int id, char *out, size_t out_sz);   /* forward decl */
 
-/* ---------------- JSON helpers (string/depth aware) ---------------- */
-/* content bounds of the "cosmetics":[ ... ] array within s */
-static int find_cosmetics_array(const char*s, size_t*cstart, size_t*cend){
-    const char*k=strstr(s,"\"cosmetics\""); if(!k)return 0;
-    const char*b=strchr(k,'['); if(!b)return 0;
-    size_t i=(size_t)(b-s); int depth=0,instr=0,esc=0;
-    for(; s[i]; i++){ char c=s[i];
-        if(instr){ if(esc)esc=0; else if(c=='\\')esc=1; else if(c=='"')instr=0; }
-        else { if(c=='"')instr=1; else if(c=='[')depth++; else if(c==']'){ depth--; if(depth==0){ *cstart=(size_t)(b-s)+1; *cend=i; return 1; } } }
+/* ========================================================================== */
+/*  Equipped set  (keyed by (id, type), one active cosmetic per type)         */
+/* ========================================================================== */
+
+/* Is (id, type) equipped? A stored entry with an empty type matches any type,
+ * and a NULL/empty query type matches any stored type (both from the bulk path). */
+static int equip_has(int id, const char *type)
+{
+    int i;
+    for (i = 0; i < g_equip_n; i++) {
+        if (g_equip[i].id != id)
+            continue;
+        if (!type || !type[0] || !g_equip[i].type[0] || !strcmp(g_equip[i].type, type))
+            return 1;
     }
     return 0;
 }
-/* next top-level {object} in arr[*pos..len). advances *pos past it. */
-static int next_object(const char*arr,size_t len,size_t*pos,size_t*ostart,size_t*oend){
-    size_t i=*pos; while(i<len && arr[i]!='{') i++; if(i>=len)return 0;
-    size_t start=i; int depth=0,instr=0,esc=0;
-    for(; i<len; i++){ char c=arr[i];
-        if(instr){ if(esc)esc=0; else if(c=='\\')esc=1; else if(c=='"')instr=0; }
-        else { if(c=='"')instr=1; else if(c=='{')depth++; else if(c=='}'){ depth--; if(depth==0){ i++; break; } } }
-    }
-    *ostart=start; *oend=i; *pos=i; return 1;
-}
-static int obj_id(const char*arr,size_t ostart,size_t oend){
-    const char*k="\"cosmeticId\""; size_t kl=strlen(k);
-    size_t i=ostart; for(; i+kl<=oend; i++){ if(memcmp(arr+i,k,kl)==0){ i+=kl; while(i<oend && (arr[i]==':'||arr[i]==' '||arr[i]=='"'))i++; return atoi(arr+i);} }
-    return -1;
-}
-static void obj_type(const char*arr,size_t ostart,size_t oend,char*out,size_t osz){
-    out[0]=0; const char*k="\"cosmeticType\":\""; size_t kl=strlen(k);
-    size_t i=ostart; for(; i+kl<=oend; i++){ if(memcmp(arr+i,k,kl)==0){ i+=kl; size_t j=0; while(i<oend&&arr[i]!='"'&&j<osz-1)out[j++]=arr[i++]; out[j]=0; return; } }
-}
-/* extract the "{...}" value of "extra_data" from a saved updateCosmetic arg */
-static char* extract_extra(const char*arg){
-    const char*k=strstr(arg,"\"extra_data\":"); if(!k)return NULL; const char*v=k+13; while(*v==' ')v++;
-    if(*v!='{') return NULL;
-    int d=0,instr=0,esc=0; const char*p=v;
-    for(; *p; p++){ char c=*p; if(instr){ if(esc)esc=0; else if(c=='\\')esc=1; else if(c=='"')instr=0; } else { if(c=='"')instr=1; else if(c=='{')d++; else if(c=='}'){ d--; if(d==0){ p++; break; } } } }
-    size_t len=(size_t)(p-v); char*out=malloc(len+1); memcpy(out,v,len); out[len]=0; return out;
-}
-/* find the saved extra_data for an item (caller holds lock). The same equipped
- * cosmetic is written under two keys: id_<N> (the colour picker sends a concrete
- * id) and type_<TYPE> (the settings dialog sends cosmetic:-1 = "the open one").
- * Merge both so every field (colour, location, ...) is restored, with the
- * id-keyed values taking precedence on a conflict. */
-static char* setting_extra_for(int id,const char*type){
-    char idk[96],tpk[96]; snprintf(idk,sizeof(idk),"id_%d__%s",id,type?type:""); snprintf(tpk,sizeof(tpk),"type_%s",type?type:"");
-    int i; char*idm=NULL,*tpm=NULL;
-    for(i=0;i<g_set_n;i++){ char k[96]; settings_key(g_set[i],k,sizeof(k)); if(!strcmp(k,idk))idm=g_set[i]; else if(!strcmp(k,tpk))tpm=g_set[i]; }
-    char*ia=idm?extract_extra(idm):NULL;   /* high precedence (last) */
-    char*ta=tpm?extract_extra(tpm):NULL;   /* low precedence (first) */
-    if(!ia && !ta) return NULL;
-    const char*A=ta?ta:"", *B=ia?ia:"";
-    size_t la=strlen(A), lb=strlen(B);
-    const char*ai=(la>=2)?A+1:""; size_t ail=(la>=2)?la-2:0;   /* inner, braces stripped */
-    const char*bi=(lb>=2)?B+1:""; size_t bil=(lb>=2)?lb-2:0;
-    char*m=(char*)malloc(ail+bil+8); size_t oi=0; m[oi++]='{';
-    if(ail){ memcpy(m+oi,ai,ail); oi+=ail; }
-    if(ail&&bil) m[oi++]=',';
-    if(bil){ memcpy(m+oi,bi,bil); oi+=bil; }
-    m[oi++]='}'; m[oi]=0;
-    free(ia); free(ta); return m;
+
+/* Write the equipped set to equipped.txt. Caller holds g_lock. */
+static void equip_save_locked(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\equipped.txt", g_dir);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    int i;
+    for (i = 0; i < g_equip_n; i++)
+        fprintf(f, "%d %s\n", g_equip[i].id, g_equip[i].type);
+    fclose(f);
 }
 
-/* write object [ostart,oend) to out at oi. Strips ,?"active":bool and prepends
- * "active":true, when 'equip'. When gdata!=NULL, strips any existing
- * ,?"globalData":{..} and prepends "globalData":<gdata>,. returns new oi. */
-static size_t put_object(char*out,size_t oi,const char*arr,size_t ostart,size_t oend,int equip,const char*gdata){
-    const char*ginner=NULL; size_t ginnl=0;
-    if(gdata){ size_t gl=strlen(gdata); if(gl>=2){ ginner=gdata+1; ginnl=gl-2; } }   /* extra_data without braces */
-    out[oi++]='{';
-    if(equip){ const char*a="\"active\":true,"; size_t al=strlen(a); memcpy(out+oi,a,al); oi+=al; }
-    if(gdata){ oi += (size_t)sprintf(out+oi,"\"globalData\":%s,",gdata); }
-    size_t i=ostart+1;
-    while(i<oend){
-        /* merge extra_data fields into cosmeticData so cosmeticData-read settings (e.g. petData) apply */
-        if(gdata && i+15<=oend && memcmp(arr+i,"\"cosmeticData\":",15)==0){
-            memcpy(out+oi,"\"cosmeticData\":",15); oi+=15; i+=15;
-            if(i<oend && arr[i]=='{'){ out[oi++]='{'; i++;
-                if(ginnl){ memcpy(out+oi,ginner,ginnl); oi+=ginnl; size_t k=i; while(k<oend&&arr[k]==' ')k++; if(k<oend&&arr[k]!='}') out[oi++]=','; }
+/* Append (id, type) to the equipped array, growing it as needed. Caller holds g_lock. */
+static void equip_push_locked(int id, const char *type)
+{
+    if (g_equip_n == g_equip_cap) {
+        g_equip_cap = g_equip_cap ? g_equip_cap * 2 : 16;
+        g_equip = (equip_t *)realloc(g_equip, sizeof(equip_t) * g_equip_cap);
+    }
+    g_equip[g_equip_n].id = id;
+    strncpy(g_equip[g_equip_n].type, type ? type : "", 31);
+    g_equip[g_equip_n].type[31] = 0;
+    g_equip_n++;
+}
+
+/* Equip (id, type): one cosmetic per type, so first drop any other item of this
+ * type, then add this one if it isn't already present, then save. */
+static void equip_add(int id, const char *type)
+{
+    EnterCriticalSection(&g_lock);
+    if (id >= 0) {
+        if (type && type[0]) {
+            int i;
+            for (i = 0; i < g_equip_n; ) {
+                if (!strcmp(g_equip[i].type, type))
+                    g_equip[i] = g_equip[--g_equip_n];   /* swap-remove */
+                else
+                    i++;
+            }
+        }
+        int already = 0, i;
+        for (i = 0; i < g_equip_n; i++) {
+            if (g_equip[i].id == id && !strcmp(g_equip[i].type, type ? type : "")) {
+                already = 1;
+                break;
+            }
+        }
+        if (!already)
+            equip_push_locked(id, type);
+        equip_save_locked();
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Unequip a specific (id, type). A NULL/empty type removes every entry with that id. */
+static void equip_remove(int id, const char *type)
+{
+    EnterCriticalSection(&g_lock);
+    int i;
+    for (i = 0; i < g_equip_n; ) {
+        if (g_equip[i].id == id && (!type || !type[0] || !strcmp(g_equip[i].type, type)))
+            g_equip[i] = g_equip[--g_equip_n];
+        else
+            i++;
+    }
+    equip_save_locked();
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Unequip a whole slot by type. The client disables a slot type-level:
+ * disableCosmetic sends {"cosmeticType":"MASK"} with no id. */
+static void equip_remove_type(const char *type)
+{
+    if (!type || !type[0])
+        return;
+    EnterCriticalSection(&g_lock);
+    int i;
+    for (i = 0; i < g_equip_n; ) {
+        if (!strcmp(g_equip[i].type, type))
+            g_equip[i] = g_equip[--g_equip_n];
+        else
+            i++;
+    }
+    equip_save_locked();
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Load equipped.txt into the equipped set at startup. */
+static void equip_load(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\equipped.txt", g_dir);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        int  id;
+        char type[32] = {0};
+        int  fields = sscanf(line, "%d %31s", &id, type);
+        if (fields < 1)
+            continue;
+
+        /* Migrate the old id-only file format by looking the type up. */
+        if (fields < 2)
+            catalog_type_of(id, type, sizeof(type));
+
+        /* Keep one entry per type on load. */
+        if (type[0]) {
+            int i;
+            for (i = 0; i < g_equip_n; ) {
+                if (!strcmp(g_equip[i].type, type))
+                    g_equip[i] = g_equip[--g_equip_n];
+                else
+                    i++;
+            }
+        }
+        equip_push_locked(id, type);
+    }
+    fclose(f);
+}
+
+/* ========================================================================== */
+/*  Per-cosmetic settings  (saved updateCosmetic arguments)                   */
+/* ========================================================================== */
+
+/*
+ * A setting's storage key:
+ *   - "id_<N>__<TYPE>"  when the arg names a concrete cosmetic (cosmetic >= 0)
+ *   - "type_<TYPE>"     when it names cosmetic -1 ("the cosmetic open in the
+ *                       settings editor")
+ *
+ * The type must be part of the id key because cosmeticIds repeat across types
+ * (id 1 is both INSIDER_NAMETAG_ICON and INSIDER_NAMETAG_BORDER); an id-only key
+ * let one type's settings overwrite another's.
+ */
+static void settings_key(const char *arg, char *out, size_t out_sz)
+{
+    out[0] = 0;
+
+    /* cosmetic id */
+    int id = -99;
+    const char *c = strstr(arg, "\"cosmetic\"");
+    if (c) {
+        c += 10;
+        while (*c && (*c == ':' || *c == ' '))
+            c++;
+        id = atoi(c);
+    }
+
+    /* type string */
+    char type[64] = {0};
+    const char *t = strstr(arg, "\"type\"");
+    if (t) {
+        t = strchr(t, ':');
+        if (t) {
+            t++;
+            while (*t && (*t == ' ' || *t == '"'))
+                t++;
+            size_t i = 0;
+            while (*t && *t != '"' && i < sizeof(type) - 1)
+                type[i++] = *t++;
+            type[i] = 0;
+        }
+    }
+
+    if (id >= 0) {
+        snprintf(out, out_sz, "id_%d__%s", id, type[0] ? type : "X");
+        return;
+    }
+    if (type[0]) {
+        snprintf(out, out_sz, "type_%s", type);
+        return;
+    }
+    snprintf(out, out_sz, "unknown");
+}
+
+/* Store a setting in the in-memory table: replace the entry with the same key,
+ * else append. Caller holds g_lock. */
+static void set_mem_put(const char *arg)
+{
+    char key[96];
+    settings_key(arg, key, sizeof(key));
+
+    int i;
+    for (i = 0; i < g_set_n; i++) {
+        char existing_key[96];
+        settings_key(g_set[i], existing_key, sizeof(existing_key));
+        if (!strcmp(existing_key, key)) {
+            free(g_set[i]);
+            g_set[i] = _strdup(arg);
+            return;
+        }
+    }
+
+    if (g_set_n == g_set_cap) {
+        g_set_cap = g_set_cap ? g_set_cap * 2 : 16;
+        g_set = (char **)realloc(g_set, sizeof(char *) * g_set_cap);
+    }
+    g_set[g_set_n++] = _strdup(arg);
+}
+
+/* Persist a setting to disk (settings\<key>.json) and the in-memory table. */
+static void settings_save(const char *arg)
+{
+    char key[96];
+    settings_key(arg, key, sizeof(key));
+
+    char dir[MAX_PATH];
+    snprintf(dir, sizeof(dir), "%s\\settings", g_dir);
+    CreateDirectoryA(dir, NULL);
+
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s.json", dir, key);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(arg, f);
+        fclose(f);
+    }
+
+    /* Delete any legacy id-only file (from before keys included the type), so an
+     * old cross-type collision clears itself. */
+    const char *c = strstr(arg, "\"cosmetic\"");
+    if (c) {
+        c += 10;
+        while (*c == ':' || *c == ' ')
+            c++;
+        int id = atoi(c);
+        if (id >= 0) {
+            char legacy[MAX_PATH];
+            snprintf(legacy, sizeof(legacy), "%s\\id_%d.json", dir, id);
+            remove(legacy);
+        }
+    }
+
+    EnterCriticalSection(&g_lock);
+    set_mem_put(arg);
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Load every settings\*.json into the in-memory table at startup. */
+static void settings_load(void)
+{
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\settings\\*.json", g_dir);
+
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+
+    do {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s\\settings\\%s", g_dir, fd.cFileName);
+        FILE *f = fopen(path, "rb");
+        if (!f)
+            continue;
+
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 0 && n < 1024 * 1024) {
+            char *buf = malloc((size_t)n + 1);
+            if (buf) {
+                size_t got = fread(buf, 1, (size_t)n, f);
+                buf[got] = 0;
+                EnterCriticalSection(&g_lock);
+                set_mem_put(buf);
+                LeaveCriticalSection(&g_lock);
+                free(buf);
+            }
+        }
+        fclose(f);
+    } while (FindNextFileA(h, &fd));
+
+    FindClose(h);
+}
+
+/* ========================================================================== */
+/*  Catalog loading / caching                                                 */
+/* ========================================================================== */
+
+/* A response is usable if it has a cosmetics array and isn't an error (e.g. the
+ * server's "rate_limited"). */
+static int looks_ok(const char *s)
+{
+    return s && strstr(s, "\"cosmetics\"") && !strstr(s, "\"error\"");
+}
+
+/* Read a whole file into a freshly malloc'd buffer (NUL-terminated), or NULL. */
+static char *read_file(const char *path, long max_size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = NULL;
+    if (n > 0 && n < max_size) {
+        buf = malloc((size_t)n + 1);
+        if (buf) {
+            size_t got = fread(buf, 1, (size_t)n, f);
+            buf[got] = 0;
+        }
+    }
+    fclose(f);
+    return buf;
+}
+
+/* catalog.json is an optional baseline so the unlock works even before the game
+ * calls getStoreItems once. */
+static void load_catalog_file(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\catalog.json", g_dir);
+    char *buf = read_file(path, 16 * 1024 * 1024);
+    if (buf) {
+        EnterCriticalSection(&g_lock);
+        free(g_catalog);
+        g_catalog = buf;
+        LeaveCriticalSection(&g_lock);
+    }
+}
+
+/* fullcatalog.json / fullstore.json are built offline (tools/build_fullcatalog.py)
+ * from the game's own blc/cosmetics/cosmetics.json, so they list every cosmetic
+ * the client has models/textures for, not just the purchasable store subset. */
+static void load_full_file(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\fullcatalog.json", g_dir);
+    char *buf = read_file(path, 32 * 1024 * 1024);
+    if (buf) {
+        EnterCriticalSection(&g_lock);
+        free(g_full);
+        g_full = buf;
+        LeaveCriticalSection(&g_lock);
+    }
+}
+
+static void load_fullstore_file(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\fullstore.json", g_dir);
+    char *buf = read_file(path, 32 * 1024 * 1024);
+    if (buf) {
+        EnterCriticalSection(&g_lock);
+        free(g_fullstore);
+        g_fullstore = buf;
+        LeaveCriticalSection(&g_lock);
+    }
+}
+
+/* Cache a fresh getStoreItems result as the live catalog. */
+static void cache_catalog(const char *s)
+{
+    if (!looks_ok(s))
+        return;
+    EnterCriticalSection(&g_lock);
+    char *c = _strdup(s);
+    if (c) {
+        free(g_catalog);
+        g_catalog = c;
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Cache the player's genuinely-owned list, and also dump it to real_latest.json
+ * (useful for seeing how configured items come back from the server). */
+static void cache_real(const char *s)
+{
+    if (!looks_ok(s))
+        return;
+    EnterCriticalSection(&g_lock);
+    char *c = _strdup(s);
+    if (c) {
+        free(g_real);
+        g_real = c;
+    }
+    LeaveCriticalSection(&g_lock);
+
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\real_latest.json", g_dir);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(s, f);
+        fclose(f);
+    }
+}
+
+/* ========================================================================== */
+/*  Minimal JSON scanning  (string- and nesting-aware, no JSON library)       */
+/* ========================================================================== */
+
+/* Find the content bounds of the "cosmetics":[ ... ] array in s.
+ * On success *arr_start = index just after '[', *arr_end = index of ']'. */
+static int find_cosmetics_array(const char *s, size_t *arr_start, size_t *arr_end)
+{
+    const char *key = strstr(s, "\"cosmetics\"");
+    if (!key)
+        return 0;
+    const char *open = strchr(key, '[');
+    if (!open)
+        return 0;
+
+    size_t i = (size_t)(open - s);
+    int depth = 0, in_str = 0, esc = 0;
+    for (; s[i]; i++) {
+        char c = s[i];
+        if (in_str) {
+            if (esc)            esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"')  in_str = 0;
+        } else {
+            if (c == '"')       in_str = 1;
+            else if (c == '[')  depth++;
+            else if (c == ']') {
+                depth--;
+                if (depth == 0) {
+                    *arr_start = (size_t)(open - s) + 1;
+                    *arr_end   = i;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Find the next top-level {object} in arr[*pos .. len). On success sets
+ * *obj_start/*obj_end to its brace bounds and advances *pos past it. */
+static int next_object(const char *arr, size_t len, size_t *pos,
+                       size_t *obj_start, size_t *obj_end)
+{
+    size_t i = *pos;
+    while (i < len && arr[i] != '{')
+        i++;
+    if (i >= len)
+        return 0;
+
+    size_t start = i;
+    int depth = 0, in_str = 0, esc = 0;
+    for (; i < len; i++) {
+        char c = arr[i];
+        if (in_str) {
+            if (esc)            esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"')  in_str = 0;
+        } else {
+            if (c == '"')       in_str = 1;
+            else if (c == '{')  depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) { i++; break; }
+            }
+        }
+    }
+    *obj_start = start;
+    *obj_end   = i;
+    *pos       = i;
+    return 1;
+}
+
+/* Read "cosmeticId":N from the object arr[obj_start .. obj_end), or -1. */
+static int obj_id(const char *arr, size_t obj_start, size_t obj_end)
+{
+    const char *key = "\"cosmeticId\"";
+    size_t kl = strlen(key);
+    size_t i;
+    for (i = obj_start; i + kl <= obj_end; i++) {
+        if (memcmp(arr + i, key, kl) == 0) {
+            i += kl;
+            while (i < obj_end && (arr[i] == ':' || arr[i] == ' ' || arr[i] == '"'))
+                i++;
+            return atoi(arr + i);
+        }
+    }
+    return -1;
+}
+
+/* Read "cosmeticType":"X" from the object into out. */
+static void obj_type(const char *arr, size_t obj_start, size_t obj_end,
+                     char *out, size_t out_sz)
+{
+    out[0] = 0;
+    const char *key = "\"cosmeticType\":\"";
+    size_t kl = strlen(key);
+    size_t i;
+    for (i = obj_start; i + kl <= obj_end; i++) {
+        if (memcmp(arr + i, key, kl) == 0) {
+            i += kl;
+            size_t j = 0;
+            while (i < obj_end && arr[i] != '"' && j < out_sz - 1)
+                out[j++] = arr[i++];
+            out[j] = 0;
+            return;
+        }
+    }
+}
+
+/* Extract the "{...}" value of "extra_data" from a saved updateCosmetic arg,
+ * as a freshly malloc'd string (braces included), or NULL. */
+static char *extract_extra(const char *arg)
+{
+    const char *key = strstr(arg, "\"extra_data\":");
+    if (!key)
+        return NULL;
+    const char *v = key + 13;
+    while (*v == ' ')
+        v++;
+    if (*v != '{')
+        return NULL;
+
+    int depth = 0, in_str = 0, esc = 0;
+    const char *p = v;
+    for (; *p; p++) {
+        char c = *p;
+        if (in_str) {
+            if (esc)            esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"')  in_str = 0;
+        } else {
+            if (c == '"')       in_str = 1;
+            else if (c == '{')  depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) { p++; break; }
+            }
+        }
+    }
+    size_t len = (size_t)(p - v);
+    char *out = malloc(len + 1);
+    memcpy(out, v, len);
+    out[len] = 0;
+    return out;
+}
+
+/*
+ * Find the saved settings for an equipped cosmetic and return them as one
+ * extra_data object. Caller holds g_lock.
+ *
+ * The same cosmetic can be saved under two keys: "id_<N>__<TYPE>" (the colour
+ * picker sends a concrete id) and "type_<TYPE>" (the settings dialog sends
+ * cosmetic -1). Merge both so every field (colour, location, ...) survives,
+ * with the id-keyed values winning on a conflict.
+ */
+static char *setting_extra_for(int id, const char *type)
+{
+    char id_key[96], type_key[96];
+    snprintf(id_key,   sizeof(id_key),   "id_%d__%s", id, type ? type : "");
+    snprintf(type_key, sizeof(type_key), "type_%s",   type ? type : "");
+
+    char *id_arg = NULL, *type_arg = NULL;
+    int i;
+    for (i = 0; i < g_set_n; i++) {
+        char k[96];
+        settings_key(g_set[i], k, sizeof(k));
+        if (!strcmp(k, id_key))        id_arg = g_set[i];
+        else if (!strcmp(k, type_key)) type_arg = g_set[i];
+    }
+
+    char *id_extra   = id_arg   ? extract_extra(id_arg)   : NULL;   /* high precedence */
+    char *type_extra = type_arg ? extract_extra(type_arg) : NULL;   /* low precedence  */
+    if (!id_extra && !type_extra)
+        return NULL;
+
+    /* Concatenate the inner fields: {<type fields>, <id fields>}. Duplicate keys
+     * resolve last-wins in the game's Gson parser, so id values win. */
+    const char *low  = type_extra ? type_extra : "";
+    const char *high = id_extra   ? id_extra   : "";
+    size_t low_len  = strlen(low),  high_len  = strlen(high);
+    const char *low_inner  = (low_len  >= 2) ? low  + 1 : "";   /* strip braces */
+    size_t      low_inner_len  = (low_len  >= 2) ? low_len  - 2 : 0;
+    const char *high_inner = (high_len >= 2) ? high + 1 : "";
+    size_t      high_inner_len = (high_len >= 2) ? high_len - 2 : 0;
+
+    char *merged = (char *)malloc(low_inner_len + high_inner_len + 8);
+    size_t out = 0;
+    merged[out++] = '{';
+    if (low_inner_len)                    { memcpy(merged + out, low_inner,  low_inner_len);  out += low_inner_len; }
+    if (low_inner_len && high_inner_len)  { merged[out++] = ','; }
+    if (high_inner_len)                   { memcpy(merged + out, high_inner, high_inner_len); out += high_inner_len; }
+    merged[out++] = '}';
+    merged[out] = 0;
+
+    free(id_extra);
+    free(type_extra);
+    return merged;
+}
+
+/* ========================================================================== */
+/*  Building the merged getAvailableCosmetics response                        */
+/* ========================================================================== */
+
+/*
+ * Copy the object arr[obj_start .. obj_end) into out at position oi, with two
+ * rewrites, and return the new oi:
+ *   - active:   strip any existing "active":bool and prepend "active":true when
+ *               `equip` is set (so this cosmetic shows as equipped).
+ *   - globalData: when `gdata` != NULL, strip any existing "globalData":{..} and
+ *               prepend "globalData":<gdata>, AND merge the same fields into
+ *               "cosmeticData" (some settings, e.g. a pet's petData, are read
+ *               from cosmeticData rather than globalData).
+ */
+static size_t put_object(char *out, size_t oi, const char *arr,
+                         size_t obj_start, size_t obj_end, int equip, const char *gdata)
+{
+    const char *g_inner = NULL;
+    size_t g_inner_len = 0;
+    if (gdata) {
+        size_t gl = strlen(gdata);
+        if (gl >= 2) { g_inner = gdata + 1; g_inner_len = gl - 2; }   /* without braces */
+    }
+
+    out[oi++] = '{';
+    if (equip) {
+        const char *a = "\"active\":true,";
+        size_t al = strlen(a);
+        memcpy(out + oi, a, al);
+        oi += al;
+    }
+    if (gdata)
+        oi += (size_t)sprintf(out + oi, "\"globalData\":%s,", gdata);
+
+    size_t i = obj_start + 1;   /* skip the opening '{' */
+    while (i < obj_end) {
+        /* "cosmeticData":{...} -> merge our settings fields into it */
+        if (gdata && i + 15 <= obj_end && memcmp(arr + i, "\"cosmeticData\":", 15) == 0) {
+            memcpy(out + oi, "\"cosmeticData\":", 15);
+            oi += 15; i += 15;
+            if (i < obj_end && arr[i] == '{') {
+                out[oi++] = '{'; i++;
+                if (g_inner_len) {
+                    memcpy(out + oi, g_inner, g_inner_len);
+                    oi += g_inner_len;
+                    size_t k = i;
+                    while (k < obj_end && arr[k] == ' ')
+                        k++;
+                    if (k < obj_end && arr[k] != '}')   /* original had fields -> separator */
+                        out[oi++] = ',';
+                }
             }
             continue;
         }
-        if(arr[i]=='"' && i+9<=oend && memcmp(arr+i,"\"active\":",9)==0){
-            size_t j=i+9;
-            if(j+4<=oend && memcmp(arr+j,"true",4)==0) j+=4;
-            else if(j+5<=oend && memcmp(arr+j,"false",5)==0) j+=5;
-            else { out[oi++]=arr[i++]; continue; }
-            if(j<oend && arr[j]==',') j++; else if(oi>0 && out[oi-1]==',') oi--;
-            i=j; continue;
+
+        /* drop any existing "active":true|false (we set it ourselves above) */
+        if (arr[i] == '"' && i + 9 <= obj_end && memcmp(arr + i, "\"active\":", 9) == 0) {
+            size_t j = i + 9;
+            if (j + 4 <= obj_end && memcmp(arr + j, "true", 4) == 0)       j += 4;
+            else if (j + 5 <= obj_end && memcmp(arr + j, "false", 5) == 0) j += 5;
+            else { out[oi++] = arr[i++]; continue; }   /* not a bool; leave it */
+            if (j < obj_end && arr[j] == ',')       j++;
+            else if (oi > 0 && out[oi - 1] == ',')  oi--;   /* was last field */
+            i = j;
+            continue;
         }
-        if(gdata && arr[i]=='"' && i+13<=oend && memcmp(arr+i,"\"globalData\":",13)==0){
-            size_t j=i+13;
-            if(j<oend && arr[j]=='{'){ int d=0,instr=0,esc=0; for(; j<oend; j++){ char c=arr[j]; if(instr){ if(esc)esc=0; else if(c=='\\')esc=1; else if(c=='"')instr=0; } else { if(c=='"')instr=1; else if(c=='{')d++; else if(c=='}'){ d--; if(d==0){ j++; break; } } } } }
-            else { while(j<oend && arr[j]!=',' && arr[j]!='}') j++; }
-            if(j<oend && arr[j]==',') j++; else if(oi>0 && out[oi-1]==',') oi--;
-            i=j; continue;
+
+        /* drop any existing "globalData":{...} (we set it ourselves above) */
+        if (gdata && arr[i] == '"' && i + 13 <= obj_end && memcmp(arr + i, "\"globalData\":", 13) == 0) {
+            size_t j = i + 13;
+            if (j < obj_end && arr[j] == '{') {
+                int depth = 0, in_str = 0, esc = 0;
+                for (; j < obj_end; j++) {
+                    char c = arr[j];
+                    if (in_str) {
+                        if (esc)            esc = 0;
+                        else if (c == '\\') esc = 1;
+                        else if (c == '"')  in_str = 0;
+                    } else {
+                        if (c == '"')       in_str = 1;
+                        else if (c == '{')  depth++;
+                        else if (c == '}') { depth--; if (depth == 0) { j++; break; } }
+                    }
+                }
+            } else {
+                while (j < obj_end && arr[j] != ',' && arr[j] != '}')
+                    j++;
+            }
+            if (j < obj_end && arr[j] == ',')      j++;
+            else if (oi > 0 && out[oi - 1] == ',') oi--;
+            i = j;
+            continue;
         }
-        out[oi++]=arr[i++];
+
+        out[oi++] = arr[i++];
     }
     return oi;
 }
 
-/* build the merged getAvailableCosmetics response. caller holds g_lock. */
-/* emit [ostart,oend) from src with the usual equip/one-active-per-type/settings
- * logic, and record its (id,type). helper for the three JSON-array passes. */
-static size_t emit_from(char*out,size_t oi,const char*src,size_t os,size_t oe,
-                        int*first,char activated[][32],int*nact,
-                        emit_t**emit,int*emn,int*emcap){
-    int id=obj_id(src,os,oe); char tp[64]; obj_type(src,os,oe,tp,sizeof(tp));
-    int act=0; char*gd=NULL;
-    if(equip_has(id,tp)){ gd=setting_extra_for(id,tp);
-        int seen=0,t; for(t=0;t<*nact;t++) if(!strcmp(activated[t],tp)){seen=1;break;}
-        if(!seen){ act=1; if(tp[0]&&*nact<128){ strncpy(activated[*nact],tp,31); activated[*nact][31]=0; (*nact)++; } } }
-    if(!*first) out[oi++]=','; *first=0;
-    oi=put_object(out,oi,src,os,oe,act,gd); free(gd);
-    if(*emn==*emcap){ *emcap=*emcap?*emcap*2:1024; *emit=(emit_t*)realloc(*emit,sizeof(emit_t)*(size_t)*emcap); }
-    (*emit)[*emn].id=id; strncpy((*emit)[*emn].type,tp,39); (*emit)[*emn].type[39]=0; (*emn)++;
+/* Record an emitted (id, type) for later dedup. */
+static void emit_record(emit_t **emit, int *emit_n, int *emit_cap, int id, const char *type)
+{
+    if (*emit_n == *emit_cap) {
+        *emit_cap = *emit_cap ? *emit_cap * 2 : 1024;
+        *emit = (emit_t *)realloc(*emit, sizeof(emit_t) * (size_t)*emit_cap);
+    }
+    (*emit)[*emit_n].id = id;
+    strncpy((*emit)[*emit_n].type, type, 39);
+    (*emit)[*emit_n].type[39] = 0;
+    (*emit_n)++;
+}
+
+static int emit_has(emit_t *emit, int emit_n, int id, const char *type)
+{
+    int i;
+    for (i = 0; i < emit_n; i++)
+        if (emit[i].id == id && !strcmp(emit[i].type, type))
+            return 1;
+    return 0;
+}
+
+/*
+ * Emit one source object into the response, applying the shared logic: mark it
+ * active (and inject its saved settings) if it is the equipped item of its type,
+ * honouring one-active-per-type, and record its (id, type). Returns the new oi.
+ *
+ * `activated` holds the types that already have an active item this build.
+ */
+static size_t emit_from(char *out, size_t oi, const char *src, size_t obj_start, size_t obj_end,
+                        int *first, char activated[][32], int *n_activated,
+                        emit_t **emit, int *emit_n, int *emit_cap)
+{
+    int  id = obj_id(src, obj_start, obj_end);
+    char type[64];
+    obj_type(src, obj_start, obj_end, type, sizeof(type));
+
+    int active = 0;
+    char *gdata = NULL;
+    if (equip_has(id, type)) {
+        gdata = setting_extra_for(id, type);
+        int seen = 0, t;
+        for (t = 0; t < *n_activated; t++)
+            if (!strcmp(activated[t], type)) { seen = 1; break; }
+        if (!seen) {
+            active = 1;
+            if (type[0] && *n_activated < 128) {
+                strncpy(activated[*n_activated], type, 31);
+                activated[*n_activated][31] = 0;
+                (*n_activated)++;
+            }
+        }
+    }
+
+    if (!*first)
+        out[oi++] = ',';
+    *first = 0;
+
+    oi = put_object(out, oi, src, obj_start, obj_end, active, gdata);
+    free(gdata);
+
+    emit_record(emit, emit_n, emit_cap, id, type);
     return oi;
 }
-static int emit_has(emit_t*emit,int emn,int id,const char*tp){ int i; for(i=0;i<emn;i++) if(emit[i].id==id && !strcmp(emit[i].type,tp)) return 1; return 0; }
 
-static char* build_merged_locked(void){
-    if(!g_catalog && !g_full) return NULL;
-    size_t cl=g_catalog?strlen(g_catalog):0, rl=g_real?strlen(g_real):0, fl=g_full?strlen(g_full):0;
-    char*out=(char*)malloc(cl+rl+fl+(size_t)g_equip_n*800+(size_t)g_set_n*1400+4096); if(!out)return NULL;
-    size_t oi=0; const char*HDR="{\"cosmetics\":["; memcpy(out,HDR,strlen(HDR)); oi=strlen(HDR);
-    int first=1;
-    int *catids=NULL,catn=0,catcap=0;
-    char activated[128][32]; int nact=0;      /* types already given an active item */
-    emit_t *emit=NULL; int emn=0,emcap=0;      /* (id,type) emitted so far, for full-catalog dedup */
-    size_t cs,ce;
-    /* 1. live store catalog */
-    if(g_catalog && find_cosmetics_array(g_catalog,&cs,&ce)){
-        size_t pos=cs,os,oe;
-        while(next_object(g_catalog,ce,&pos,&os,&oe)){
-            int id=obj_id(g_catalog,os,oe);
-            if(catn==catcap){catcap=catcap?catcap*2:512;catids=(int*)realloc(catids,sizeof(int)*catcap);} catids[catn++]=id;
-            oi=emit_from(out,oi,g_catalog,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
+/*
+ * Build the response we return from getAvailableCosmetics: a single cosmetics
+ * array merged from, in order,
+ *   1. the live store catalog        (everything becomes "owned"),
+ *   2. the player's real owned items not already in the store,
+ *   3. synthetic INSIDER_* nametag items from saved settings,
+ *   4. the full local render catalog (premium cloaks, glowing eyes, every
+ *      nametag icon, ...) for anything the server never lists.
+ * Caller holds g_lock.
+ */
+static char *build_merged_locked(void)
+{
+    if (!g_catalog && !g_full)
+        return NULL;
+
+    size_t cat_len   = g_catalog ? strlen(g_catalog) : 0;
+    size_t real_len  = g_real    ? strlen(g_real)    : 0;
+    size_t full_len  = g_full    ? strlen(g_full)    : 0;
+    /* Slack: each equipped item may gain an injected globalData (~800B) and each
+     * saved setting may become a synthetic item (~1400B). */
+    char *out = (char *)malloc(cat_len + real_len + full_len
+                               + (size_t)g_equip_n * 800
+                               + (size_t)g_set_n * 1400 + 4096);
+    if (!out)
+        return NULL;
+
+    const char *HDR = "{\"cosmetics\":[";
+    memcpy(out, HDR, strlen(HDR));
+    size_t oi = strlen(HDR);
+    int first = 1;
+
+    char activated[128][32];   /* types already given an active item */
+    int  n_activated = 0;
+    emit_t *emit = NULL;        /* (id,type) emitted so far, for full-catalog dedup */
+    int  emit_n = 0, emit_cap = 0;
+    size_t arr_start, arr_end;
+
+    /* 1. live store catalog -- also collect its ids for the real-list dedup */
+    int *cat_ids = NULL, cat_n = 0, cat_cap = 0;
+    if (g_catalog && find_cosmetics_array(g_catalog, &arr_start, &arr_end)) {
+        size_t pos = arr_start, os, oe;
+        while (next_object(g_catalog, arr_end, &pos, &os, &oe)) {
+            int id = obj_id(g_catalog, os, oe);
+            if (cat_n == cat_cap) {
+                cat_cap = cat_cap ? cat_cap * 2 : 512;
+                cat_ids = (int *)realloc(cat_ids, sizeof(int) * cat_cap);
+            }
+            cat_ids[cat_n++] = id;
+            oi = emit_from(out, oi, g_catalog, os, oe, &first,
+                           activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
-    /* 2. genuinely-owned items not in the store (dedup by id, as before) */
-    if(g_real && find_cosmetics_array(g_real,&cs,&ce)){
-        size_t pos=cs,os,oe;
-        while(next_object(g_real,ce,&pos,&os,&oe)){
-            int id=obj_id(g_real,os,oe);
-            int dup=0,i; for(i=0;i<catn;i++) if(catids[i]==id){dup=1;break;}
-            if(dup) continue;
-            oi=emit_from(out,oi,g_real,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
+
+    /* 2. genuinely-owned items the store didn't list (dedup by id) */
+    if (g_real && find_cosmetics_array(g_real, &arr_start, &arr_end)) {
+        size_t pos = arr_start, os, oe;
+        while (next_object(g_real, arr_end, &pos, &os, &oe)) {
+            int id = obj_id(g_real, os, oe);
+            int dup = 0, i;
+            for (i = 0; i < cat_n; i++)
+                if (cat_ids[i] == id) { dup = 1; break; }
+            if (dup)
+                continue;
+            oi = emit_from(out, oi, g_real, os, oe, &first,
+                           activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
-    free(catids);
-    /* 3. synthetic INSIDER_* items (nametag border/message/icon). Premium+ features
-     * the server never lists, rendered from saved updateCosmetic settings:
-     * type + extra_data -> globalData, active:true. Emitted before the full-catalog
-     * pass so the full catalog's non-active placeholder (same id,type) is skipped. */
+    free(cat_ids);
+
+    /* 3. synthetic INSIDER_* nametag items (border/icon/message). These Premium+
+     *    features never appear in the catalog or owned list, so we synthesise
+     *    them from the saved updateCosmetic settings: type + extra_data ->
+     *    globalData, active:true. Emitted before the full-catalog pass so the
+     *    full catalog's non-active placeholder for the same (id,type) is skipped. */
     {
         int si;
-        for(si=0; si<g_set_n; si++){
-            const char*arg=g_set[si]; if(!arg) continue;
-            char tp[64]={0}; const char*t=strstr(arg,"\"type\"");
-            if(t){ t=strchr(t,':'); if(t){ t++; while(*t==' '||*t=='"')t++; size_t j=0; while(*t&&*t!='"'&&j<sizeof(tp)-1)tp[j++]=*t++; tp[j]=0; } }
-            if(strncmp(tp,"INSIDER_",8)!=0) continue;
-            int id=-1; const char*c=strstr(arg,"\"cosmetic\""); if(c){ c+=10; while(*c==':'||*c==' ')c++; id=atoi(c); }
-            char*extra=extract_extra(arg); if(!extra) continue;
-            if(!first) out[oi++]=','; first=0;
-            oi += (size_t)sprintf(out+oi,
-                "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},\"active\":true,\"globalData\":%s,\"sourceData\":{\"source\":\"BLD3\"}}",
-                id, tp, extra);
+        for (si = 0; si < g_set_n; si++) {
+            const char *arg = g_set[si];
+            if (!arg)
+                continue;
+
+            char type[64] = {0};
+            const char *t = strstr(arg, "\"type\"");
+            if (t) {
+                t = strchr(t, ':');
+                if (t) {
+                    t++;
+                    while (*t == ' ' || *t == '"')
+                        t++;
+                    size_t j = 0;
+                    while (*t && *t != '"' && j < sizeof(type) - 1)
+                        type[j++] = *t++;
+                    type[j] = 0;
+                }
+            }
+            if (strncmp(type, "INSIDER_", 8) != 0)
+                continue;
+
+            int id = -1;
+            const char *c = strstr(arg, "\"cosmetic\"");
+            if (c) {
+                c += 10;
+                while (*c == ':' || *c == ' ')
+                    c++;
+                id = atoi(c);
+            }
+
+            char *extra = extract_extra(arg);
+            if (!extra)
+                continue;
+
+            if (!first)
+                out[oi++] = ',';
+            first = 0;
+            oi += (size_t)sprintf(out + oi,
+                "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},"
+                "\"active\":true,\"globalData\":%s,\"sourceData\":{\"source\":\"BLD3\"}}",
+                id, type, extra);
             free(extra);
-            if(emn==emcap){emcap=emcap?emcap*2:1024;emit=(emit_t*)realloc(emit,sizeof(emit_t)*(size_t)emcap);} emit[emn].id=id; strncpy(emit[emn].type,tp,39); emit[emn].type[39]=0; emn++;
+
+            emit_record(&emit, &emit_n, &emit_cap, id, type);
         }
     }
-    /* 4. full local render catalog: every item the client can draw but the server
-     * never sent (premium cloaks, glowing eyes, all nametag icons, ...), deduped by
-     * (id,type) against everything above. Equip/settings handled as usual, so these
-     * become equippable and persist. Local only; visible to this player. */
-    if(g_full && find_cosmetics_array(g_full,&cs,&ce)){
-        size_t pos=cs,os,oe;
-        while(next_object(g_full,ce,&pos,&os,&oe)){
-            int id=obj_id(g_full,os,oe); char tp[64]; obj_type(g_full,os,oe,tp,sizeof(tp));
-            if(emit_has(emit,emn,id,tp)) continue;
-            oi=emit_from(out,oi,g_full,os,oe,&first,activated,&nact,&emit,&emn,&emcap);
+
+    /* 4. full local render catalog: anything the client can draw but the server
+     *    never sent, deduped by (id,type) against everything above. Equip and
+     *    settings apply as usual, so these become equippable and persist. Local
+     *    only; visible to this player. */
+    if (g_full && find_cosmetics_array(g_full, &arr_start, &arr_end)) {
+        size_t pos = arr_start, os, oe;
+        while (next_object(g_full, arr_end, &pos, &os, &oe)) {
+            int id = obj_id(g_full, os, oe);
+            char type[64];
+            obj_type(g_full, os, oe, type, sizeof(type));
+            if (emit_has(emit, emit_n, id, type))
+                continue;
+            oi = emit_from(out, oi, g_full, os, oe, &first,
+                           activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
+
     free(emit);
-    out[oi++]=']'; out[oi++]='}'; out[oi]=0;
+    out[oi++] = ']';
+    out[oi++] = '}';
+    out[oi] = 0;
     return out;
 }
 
-/* ---------------- arg parsing ---------------- */
-static int parse_first_id(const char*s){ if(!s)return -1; const char*p=strstr(s,"\"cosmeticId\""); if(!p)return -1; p+=12; while(*p&&(*p==':'||*p==' '||*p=='"'))p++; return atoi(p); }
+/* ========================================================================== */
+/*  Argument parsing helpers                                                  */
+/* ========================================================================== */
 
-/* ---------------- hooks ---------------- */
-/* append the full local store (fullstore.json) to a getStoreItems response,
- * deduped by (id,type). The client only applies a cosmetic's saved settings for
- * items it registered from getStoreItems; registering all of them is what makes
- * colour / nametag / eyes settings persist for the injected catalog, the same
- * way they already do for real store items. latestProductIds is preserved. */
-static char* build_store_merged(const char*orig){
-    if(!orig||!g_fullstore) return NULL;
-    size_t cs,ce; if(!find_cosmetics_array(orig,&cs,&ce)) return NULL;
-    size_t ol=strlen(orig), fsl=strlen(g_fullstore);
-    char*out=(char*)malloc(ol+fsl+4096); if(!out) return NULL;
-    emit_t*have=NULL; int hn=0,hcap=0;
-    { size_t pos=cs,os,oe; while(next_object(orig,ce,&pos,&os,&oe)){ int id=obj_id(orig,os,oe); char tp[64]; obj_type(orig,os,oe,tp,sizeof(tp)); if(hn==hcap){hcap=hcap?hcap*2:512;have=(emit_t*)realloc(have,sizeof(emit_t)*(size_t)hcap);} have[hn].id=id; strncpy(have[hn].type,tp,39); have[hn].type[39]=0; hn++; } }
-    size_t oi=ce; memcpy(out,orig,ce);       /* everything up to the array's closing ] */
-    int wrote = (hn>0);
-    size_t fcs,fce;
-    if(find_cosmetics_array(g_fullstore,&fcs,&fce)){
-        size_t pos=fcs,os,oe;
-        while(next_object(g_fullstore,fce,&pos,&os,&oe)){
-            int id=obj_id(g_fullstore,os,oe); char tp[64]; obj_type(g_fullstore,os,oe,tp,sizeof(tp));
-            if(emit_has(have,hn,id,tp)) continue;
-            if(wrote) out[oi++]=','; wrote=1;
-            size_t len=oe-os; memcpy(out+oi,g_fullstore+os,len); oi+=len;
+/* Read the first "cosmeticId":N from an enable/disable/bulk arg, or -1. */
+static int parse_first_id(const char *s)
+{
+    if (!s)
+        return -1;
+    const char *p = strstr(s, "\"cosmeticId\"");
+    if (!p)
+        return -1;
+    p += 12;
+    while (*p && (*p == ':' || *p == ' ' || *p == '"'))
+        p++;
+    return atoi(p);
+}
+
+/* Read the type from either "cosmeticType":"X" (disable) or "type":"X" (enable). */
+static void parse_any_type(const char *s, char *out, size_t out_sz)
+{
+    out[0] = 0;
+    size_t skip = 16;
+    const char *t = strstr(s, "\"cosmeticType\":\"");
+    if (!t) { t = strstr(s, "\"type\":\""); skip = 8; }
+    if (!t)
+        return;
+    t += skip;
+    size_t i = 0;
+    while (*t && *t != '"' && i < out_sz - 1)
+        out[i++] = *t++;
+    out[i] = 0;
+}
+
+/* Look up a cosmeticId's type from the cached catalog / real list (used to
+ * migrate the old id-only equipped.txt format). */
+static int catalog_type_of(int id, char *out, size_t out_sz)
+{
+    char needle[32];
+    snprintf(needle, sizeof(needle), "\"cosmeticId\":%d,", id);
+    const char *p = g_catalog ? strstr(g_catalog, needle) : NULL;
+    if (!p && g_real)
+        p = strstr(g_real, needle);
+    if (!p)
+        return 0;
+    const char *t = strstr(p, "\"cosmeticType\":\"");
+    if (!t)
+        return 0;
+    t += 16;
+    size_t i = 0;
+    while (*t && *t != '"' && i < out_sz - 1)
+        out[i++] = *t++;
+    out[i] = 0;
+    return 1;
+}
+
+/* ========================================================================== */
+/*  Native-method hooks                                                       */
+/* ========================================================================== */
+
+/*
+ * getStoreItems: append our full local catalog to the real result, deduped by
+ * (id,type), preserving latestProductIds. The client only applies a cosmetic's
+ * saved settings for items it *registered* from getStoreItems, so registering
+ * all of them is what makes colour / nametag / eyes settings persist for the
+ * injected catalog -- the same way they already do for real store items.
+ */
+static char *build_store_merged(const char *orig)
+{
+    if (!orig || !g_fullstore)
+        return NULL;
+
+    size_t arr_start, arr_end;
+    if (!find_cosmetics_array(orig, &arr_start, &arr_end))
+        return NULL;
+
+    size_t orig_len = strlen(orig), fullstore_len = strlen(g_fullstore);
+    char *out = (char *)malloc(orig_len + fullstore_len + 4096);
+    if (!out)
+        return NULL;
+
+    /* collect the ids already in the store, so we don't add duplicates */
+    emit_t *have = NULL;
+    int have_n = 0, have_cap = 0;
+    {
+        size_t pos = arr_start, os, oe;
+        while (next_object(orig, arr_end, &pos, &os, &oe)) {
+            int id = obj_id(orig, os, oe);
+            char type[64];
+            obj_type(orig, os, oe, type, sizeof(type));
+            emit_record(&have, &have_n, &have_cap, id, type);
         }
     }
-    memcpy(out+oi,orig+ce,ol-ce); oi+=ol-ce; out[oi]=0;   /* "],...latestProductIds...}" */
+
+    /* copy the original up to the array's closing ']' */
+    size_t oi = arr_end;
+    memcpy(out, orig, arr_end);
+
+    /* append the full-store items not already present */
+    int wrote = (have_n > 0);
+    size_t fs_start, fs_end;
+    if (find_cosmetics_array(g_fullstore, &fs_start, &fs_end)) {
+        size_t pos = fs_start, os, oe;
+        while (next_object(g_fullstore, fs_end, &pos, &os, &oe)) {
+            int id = obj_id(g_fullstore, os, oe);
+            char type[64];
+            obj_type(g_fullstore, os, oe, type, sizeof(type));
+            if (emit_has(have, have_n, id, type))
+                continue;
+            if (wrote)
+                out[oi++] = ',';
+            wrote = 1;
+            size_t len = oe - os;
+            memcpy(out + oi, g_fullstore + os, len);
+            oi += len;
+        }
+    }
+
+    /* append the original's tail: "], ...latestProductIds...}" */
+    memcpy(out + oi, orig + arr_end, orig_len - arr_end);
+    oi += orig_len - arr_end;
+    out[oi] = 0;
+
     free(have);
     return out;
 }
-static jstring JNICALL h_getStore(JNIEnv*e,jobject s){
-    jstring r=o_getStore?o_getStore(e,s):NULL;
-    if(r){ const char*c=(*e)->GetStringUTFChars(e,r,NULL);
-        if(c){ cache_catalog(c);
-            EnterCriticalSection(&g_lock); char*merged=build_store_merged(c); LeaveCriticalSection(&g_lock);
-            if(merged){ jstring out=(*e)->NewStringUTF(e,merged); free(merged); (*e)->ReleaseStringUTFChars(e,r,c); logmsg("getStoreItems -> merged full store"); return out; }
-            (*e)->ReleaseStringUTFChars(e,r,c);
+
+static jstring JNICALL h_getStore(JNIEnv *env, jobject self)
+{
+    jstring r = o_getStore ? o_getStore(env, self) : NULL;
+    if (r) {
+        const char *c = (*env)->GetStringUTFChars(env, r, NULL);
+        if (c) {
+            cache_catalog(c);
+
+            EnterCriticalSection(&g_lock);
+            char *merged = build_store_merged(c);
+            LeaveCriticalSection(&g_lock);
+
+            if (merged) {
+                jstring out = (*env)->NewStringUTF(env, merged);
+                free(merged);
+                (*env)->ReleaseStringUTFChars(env, r, c);
+                logmsg("getStoreItems -> merged full store");
+                return out;
+            }
+            (*env)->ReleaseStringUTFChars(env, r, c);
         }
     }
     return r;
 }
-/* Directly flip Premium+ on the live Wrapper: set the premium field and add the
- * "insider"/"premiumplus" permissions to the permissions list (what aFY's menu
- * and other gates read via getPermissions().contains(...)). Robust to bF's async
- * permission worker. `w` is the Wrapper instance. */
-static void grant_premium(JNIEnv*e,jobject w){
-    if(!w) return;
-    jclass cls=(*e)->GetObjectClass(e,w); if(!cls) return;
-    jfieldID pf=(*e)->GetFieldID(e,cls,"premium","Z"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
-    if(pf)(*e)->SetBooleanField(e,w,pf,JNI_TRUE);
-    jfieldID lf=(*e)->GetFieldID(e,cls,"permissions","Ljava/util/List;"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
-    if(!lf){ (*e)->DeleteLocalRef(e,cls); return; }
-    jobject list=(*e)->GetObjectField(e,w,lf);
-    if(list){
-        jclass lc=(*e)->FindClass(e,"java/util/List");
-        jmethodID mHas=(*e)->GetMethodID(e,lc,"contains","(Ljava/lang/Object;)Z");
-        jmethodID mAdd=(*e)->GetMethodID(e,lc,"add","(Ljava/lang/Object;)Z");
-        jmethodID mSize=(*e)->GetMethodID(e,lc,"size","()I");
-        const char*perms[2]={"insider","premiumplus"}; int i;
-        for(i=0;i<2;i++){ jstring js=(*e)->NewStringUTF(e,perms[i]); if(js){ if(!(*e)->CallBooleanMethod(e,list,mHas,js)) (*e)->CallBooleanMethod(e,list,mAdd,js); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e); (*e)->DeleteLocalRef(e,js);} }
-        jint sz=(*e)->CallIntMethod(e,list,mSize); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e);
-        char b[64]; snprintf(b,sizeof(b),"premium: granted (permissions size=%d)",(int)sz); logmsg(b);
-        (*e)->DeleteLocalRef(e,list); (*e)->DeleteLocalRef(e,lc);
-    } else logmsg("premium: permissions list is null");
-    (*e)->DeleteLocalRef(e,cls);
-}
-/* getWebPermissions: grant Premium+ by adding the "insider" and "premiumplus"
- * permissions to whatever the server returns, and set the premium field. */
-static jstring JNICALL h_webperm(JNIEnv*e,jobject s){
-    /* best-effort: flip the Wrapper.premium field so isPremium() is true too */
-    jclass cls=(*e)->GetObjectClass(e,s); if(cls){ jfieldID fid=(*e)->GetFieldID(e,cls,"premium","Z"); if((*e)->ExceptionCheck(e))(*e)->ExceptionClear(e); if(fid)(*e)->SetBooleanField(e,s,fid,JNI_TRUE); }
-    jstring r=o_webperm?o_webperm(e,s):NULL;
-    char*out=NULL; const char*ADD="\"insider\",\"premiumplus\"";
-    if(r){ const char*c=(*e)->GetStringUTFChars(e,r,NULL);
-        if(c){ if(strstr(c,"\"insider\"")){ out=_strdup(c); }   /* already premium */
-            else { const char*nd="\"permissions\":["; const char*p=strstr(c,nd);
-                if(p){ size_t pre=(size_t)(p-c)+strlen(nd); int empty=(c[pre]==']');
-                    out=(char*)malloc(strlen(c)+48); memcpy(out,c,pre); size_t oi=pre;
-                    memcpy(out+oi,ADD,strlen(ADD)); oi+=strlen(ADD); if(!empty)out[oi++]=',';
-                    strcpy(out+oi,c+pre); } }
-            (*e)->ReleaseStringUTFChars(e,r,c); } }
-    if(!out) out=_strdup("{\"permissions\":[\"insider\",\"premiumplus\",\"view\",\"blc4\",\"user\"]}");
-    jstring js=(*e)->NewStringUTF(e,out); free(out); logmsg("getWebPermissions -> premium+"); return js;
-}
-static jstring JNICALL h_getAvail(JNIEnv*e,jobject self,jstring a){
-    grant_premium(e,self);                /* keep Premium+ status flipped */
-    /* refresh real owned list (preserves genuinely-owned items) */
-    if(o_getAvail){ jstring rv=o_getAvail(e,self,a); if(rv){const char*c=(*e)->GetStringUTFChars(e,rv,NULL);if(c){cache_real(c);(*e)->ReleaseStringUTFChars(e,rv,c);}} }
-    /* ensure catalog present */
-    EnterCriticalSection(&g_lock); int have=g_catalog!=NULL; LeaveCriticalSection(&g_lock);
-    if(!have && o_getStore){ jstring st=o_getStore(e,self); if(st){const char*c=(*e)->GetStringUTFChars(e,st,NULL);if(c){cache_catalog(c);(*e)->ReleaseStringUTFChars(e,st,c);}} }
-    EnterCriticalSection(&g_lock); char*resp=build_merged_locked(); LeaveCriticalSection(&g_lock);
-    if(resp){ jstring out=(*e)->NewStringUTF(e,resp); free(resp); logmsg("getAvailableCosmetics -> merged catalog (+active)"); return out; }
-    return o_getAvail?o_getAvail(e,self,a):NULL;
-}
-/* read the type from either "cosmeticType":"X" (disable) or "type":"X" (enable) */
-static void parse_any_type(const char*s,char*out,size_t osz){ out[0]=0; const char*t=strstr(s,"\"cosmeticType\":\""); size_t skip=16; if(!t){t=strstr(s,"\"type\":\""); skip=8;} if(!t)return; t+=skip; size_t i=0; while(*t&&*t!='"'&&i<osz-1)out[i++]=*t++; out[i]=0; }
-static jstring JNICALL h_enable(JNIEnv*e,jobject s,jstring a){(void)s;if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){logarg("enableCosmetic",c);char tp[64];parse_any_type(c,tp,sizeof(tp));equip_add(parse_first_id(c),tp);(*e)->ReleaseStringUTFChars(e,a,c);}}logmsg("enableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
-/* disableCosmetic is type-level: {"cosmeticType":"MASK"} with no id. Remove every
- * equipped item of that type (one per type, so that's the active one). If a
- * concrete id is ever present, remove just that (id,type). */
-static jstring JNICALL h_disable(JNIEnv*e,jobject s,jstring a){(void)s;
-    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("disableCosmetic",c);
-        char tp[64]; parse_any_type(c,tp,sizeof(tp)); int id=parse_first_id(c);
-        if(id>=0) equip_remove(id,tp[0]?tp:NULL); else if(tp[0]) equip_remove_type(tp);
-        (*e)->ReleaseStringUTFChars(e,a,c);} }
-    logmsg("disableCosmetic -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
-static void bulk_apply(JNIEnv*e,jstring a,int add){if(!a)return;const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(!c)return;logarg(add?"enableBulk":"disableBulk",c);const char*p=c;while((p=strstr(p,"\"cosmeticId\""))){p+=12;while(*p&&(*p==':'||*p==' '||*p=='"'))p++;int id=atoi(p);if(add)equip_add(id,NULL);else equip_remove(id,NULL);}(*e)->ReleaseStringUTFChars(e,a,c);}
-/* updateCosmetic: persist the settings (keyed by (id,type)) and return success
- * locally. We must NOT pass it through: the server rejects premium cosmetic
- * updates (we aren't really premium), which pops "Failed to update..." / the
- * rate-limit warning and makes the client revert the change. Returning success
- * (like enable/disable) lets the client apply it live; our injection into
- * getAvailableCosmetics restores it on relaunch. */
-static jstring JNICALL h_update(JNIEnv*e,jobject s,jstring a){
-    (void)g_upd;(void)s;
-    if(a){const char*c=(*e)->GetStringUTFChars(e,a,NULL);if(c){ logarg("updateCosmetic",c); settings_save(c); logmsg("updateCosmetic -> settings saved (local)"); (*e)->ReleaseStringUTFChars(e,a,c);} }
-    return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");
-}
-/* look up a cosmeticId's type from the catalog/real JSON */
-static int catalog_type_of(int id,char*out,size_t osz){
-    char needle[32]; snprintf(needle,sizeof(needle),"\"cosmeticId\":%d,",id);
-    const char*p = g_catalog?strstr(g_catalog,needle):NULL;
-    if(!p && g_real) p=strstr(g_real,needle);
-    if(!p) return 0;
-    const char*t=strstr(p,"\"cosmeticType\":\""); if(!t)return 0; t+=16;
-    size_t i=0; while(*t&&*t!='"'&&i<osz-1)out[i++]=*t++; out[i]=0; return 1;
-}
-static jstring JNICALL h_enableBulk(JNIEnv*e,jobject s,jstring a){(void)s;bulk_apply(e,a,1);logmsg("enableCosmeticsBulk -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
-static jstring JNICALL h_disableBulk(JNIEnv*e,jobject s,jstring a){(void)s;bulk_apply(e,a,0);logmsg("disableCosmeticBulk -> saved");return (*e)->NewStringUTF(e,"{\"success\":true,\"error\":\"\"}");}
 
-static void JNICALL OnBind(jvmtiEnv*jvmti,JNIEnv*jni,jthread t,jmethodID m,void*addr,void**newp){
-    (void)jni;(void)t; char*nm=NULL,*sg=NULL;
-    if((*jvmti)->GetMethodName(jvmti,m,&nm,&sg,NULL)==JVMTI_ERROR_NONE && nm){
-        int hit=1; char b[160];
-        if(!strcmp(nm,"getAvailableCosmetics")){o_getAvail=(fn_ss_t)addr;*newp=(void*)&h_getAvail;}
-        else if(!strcmp(nm,"getStoreItems"))     {o_getStore=(fn_s_t)addr;*newp=(void*)&h_getStore;}
-        else if(!strcmp(nm,"getWebPermissions")) {o_webperm=(fn_s_t)addr;*newp=(void*)&h_webperm;}
-        else if(!strcmp(nm,"enableCosmetic"))     {o_enable=(fn_ss_t)addr;*newp=(void*)&h_enable;}
-        else if(!strcmp(nm,"disableCosmetic"))    {o_disable=(fn_ss_t)addr;*newp=(void*)&h_disable;}
-        else if(!strcmp(nm,"updateCosmetic"))     {o_update=(fn_ss_t)addr;*newp=(void*)&h_update;}
-        else if(!strcmp(nm,"enableCosmeticsBulk")){o_enableBulk=(fn_ss_t)addr;*newp=(void*)&h_enableBulk;}
-        else if(!strcmp(nm,"disableCosmeticBulk")){o_disableBulk=(fn_ss_t)addr;*newp=(void*)&h_disableBulk;}
-        else hit=0;
-        if(hit){snprintf(b,sizeof(b),"hooked %s",nm);logmsg(b);}
+/*
+ * Flip Premium+ on directly, on the live Wrapper object: set its `premium`
+ * field and add the "insider"/"premiumplus" strings to its permissions list
+ * (what the premium menu and other gates read via
+ * getPermissions().contains(...)). Robust to the client's async permission
+ * worker, which rebuilds the list. `w` is the Wrapper instance.
+ */
+static void grant_premium(JNIEnv *env, jobject w)
+{
+    if (!w)
+        return;
+    jclass cls = (*env)->GetObjectClass(env, w);
+    if (!cls)
+        return;
+
+    jfieldID premium_field = (*env)->GetFieldID(env, cls, "premium", "Z");
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (premium_field)
+        (*env)->SetBooleanField(env, w, premium_field, JNI_TRUE);
+
+    jfieldID perms_field = (*env)->GetFieldID(env, cls, "permissions", "Ljava/util/List;");
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (!perms_field) {
+        (*env)->DeleteLocalRef(env, cls);
+        return;
     }
-    if(nm)(*jvmti)->Deallocate(jvmti,(unsigned char*)nm);
-    if(sg)(*jvmti)->Deallocate(jvmti,(unsigned char*)sg);
+
+    jobject list = (*env)->GetObjectField(env, w, perms_field);
+    if (list) {
+        jclass    list_cls = (*env)->FindClass(env, "java/util/List");
+        jmethodID m_has  = (*env)->GetMethodID(env, list_cls, "contains", "(Ljava/lang/Object;)Z");
+        jmethodID m_add  = (*env)->GetMethodID(env, list_cls, "add",      "(Ljava/lang/Object;)Z");
+        jmethodID m_size = (*env)->GetMethodID(env, list_cls, "size",     "()I");
+
+        const char *perms[2] = { "insider", "premiumplus" };
+        int i;
+        for (i = 0; i < 2; i++) {
+            jstring js = (*env)->NewStringUTF(env, perms[i]);
+            if (js) {
+                if (!(*env)->CallBooleanMethod(env, list, m_has, js))
+                    (*env)->CallBooleanMethod(env, list, m_add, js);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                (*env)->DeleteLocalRef(env, js);
+            }
+        }
+        jint sz = (*env)->CallIntMethod(env, list, m_size);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+
+        char b[64];
+        snprintf(b, sizeof(b), "premium: granted (permissions size=%d)", (int)sz);
+        logmsg(b);
+
+        (*env)->DeleteLocalRef(env, list);
+        (*env)->DeleteLocalRef(env, list_cls);
+    } else {
+        logmsg("premium: permissions list is null");
+    }
+    (*env)->DeleteLocalRef(env, cls);
 }
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*vm,char*options,void*reserved){
-    (void)reserved; (void)vm; strncpy(g_dir,(options&&options[0])?options:"C:\\badlion-probe",sizeof(g_dir)-1); CreateDirectoryA(g_dir,NULL);
+/*
+ * getWebPermissions: grant Premium+ by adding the "insider" and "premiumplus"
+ * strings to whatever permissions the server returned, and also set the Wrapper
+ * `premium` field so isPremium() is true.
+ */
+static jstring JNICALL h_webperm(JNIEnv *env, jobject self)
+{
+    /* best-effort: flip Wrapper.premium */
+    jclass cls = (*env)->GetObjectClass(env, self);
+    if (cls) {
+        jfieldID fid = (*env)->GetFieldID(env, cls, "premium", "Z");
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (fid)
+            (*env)->SetBooleanField(env, self, fid, JNI_TRUE);
+    }
+
+    jstring r = o_webperm ? o_webperm(env, self) : NULL;
+    char *out = NULL;
+    const char *ADD = "\"insider\",\"premiumplus\"";
+
+    if (r) {
+        const char *c = (*env)->GetStringUTFChars(env, r, NULL);
+        if (c) {
+            if (strstr(c, "\"insider\"")) {
+                out = _strdup(c);                       /* already premium */
+            } else {
+                const char *key = "\"permissions\":[";
+                const char *p = strstr(c, key);
+                if (p) {
+                    size_t pre = (size_t)(p - c) + strlen(key);
+                    int empty = (c[pre] == ']');
+                    out = (char *)malloc(strlen(c) + 48);
+                    memcpy(out, c, pre);
+                    size_t oi = pre;
+                    memcpy(out + oi, ADD, strlen(ADD));
+                    oi += strlen(ADD);
+                    if (!empty)
+                        out[oi++] = ',';
+                    strcpy(out + oi, c + pre);
+                }
+            }
+            (*env)->ReleaseStringUTFChars(env, r, c);
+        }
+    }
+    if (!out)
+        out = _strdup("{\"permissions\":[\"insider\",\"premiumplus\",\"view\",\"blc4\",\"user\"]}");
+
+    jstring js = (*env)->NewStringUTF(env, out);
+    free(out);
+    logmsg("getWebPermissions -> premium+");
+    return js;
+}
+
+/*
+ * getAvailableCosmetics: the heart of the unlock. Keep Premium+ flipped, refresh
+ * the cache of genuinely-owned items, make sure we have a catalog, then return
+ * the merged "you own everything" list.
+ */
+static jstring JNICALL h_getAvail(JNIEnv *env, jobject self, jstring arg)
+{
+    grant_premium(env, self);
+
+    /* refresh the real owned list, so genuinely-owned items keep their data */
+    if (o_getAvail) {
+        jstring rv = o_getAvail(env, self, arg);
+        if (rv) {
+            const char *c = (*env)->GetStringUTFChars(env, rv, NULL);
+            if (c) {
+                cache_real(c);
+                (*env)->ReleaseStringUTFChars(env, rv, c);
+            }
+        }
+    }
+
+    /* ensure a catalog is present, fetching the store once if needed */
+    EnterCriticalSection(&g_lock);
+    int have_catalog = (g_catalog != NULL);
+    LeaveCriticalSection(&g_lock);
+    if (!have_catalog && o_getStore) {
+        jstring st = o_getStore(env, self);
+        if (st) {
+            const char *c = (*env)->GetStringUTFChars(env, st, NULL);
+            if (c) {
+                cache_catalog(c);
+                (*env)->ReleaseStringUTFChars(env, st, c);
+            }
+        }
+    }
+
+    EnterCriticalSection(&g_lock);
+    char *resp = build_merged_locked();
+    LeaveCriticalSection(&g_lock);
+
+    if (resp) {
+        jstring out = (*env)->NewStringUTF(env, resp);
+        free(resp);
+        logmsg("getAvailableCosmetics -> merged catalog (+active)");
+        return out;
+    }
+    return o_getAvail ? o_getAvail(env, self, arg) : NULL;
+}
+
+/* A canned success reply for the equip/update hooks (they never reach the server). */
+#define SUCCESS_JSON "{\"success\":true,\"error\":\"\"}"
+
+/* enableCosmetic: record the equip and answer success. Arg: {"cosmeticId":N,"type":"T"}. */
+static jstring JNICALL h_enable(JNIEnv *env, jobject self, jstring arg)
+{
+    (void)self;
+    if (arg) {
+        const char *c = (*env)->GetStringUTFChars(env, arg, NULL);
+        if (c) {
+            logarg("enableCosmetic", c);
+            char type[64];
+            parse_any_type(c, type, sizeof(type));
+            equip_add(parse_first_id(c), type);
+            (*env)->ReleaseStringUTFChars(env, arg, c);
+        }
+    }
+    logmsg("enableCosmetic -> saved");
+    return (*env)->NewStringUTF(env, SUCCESS_JSON);
+}
+
+/*
+ * disableCosmetic: unequip and answer success. The client sends this type-level,
+ * {"cosmeticType":"MASK"} with no id, so remove every equipped item of that type
+ * (one per type, so that's the active one). If a concrete id is ever present,
+ * remove just that (id, type).
+ */
+static jstring JNICALL h_disable(JNIEnv *env, jobject self, jstring arg)
+{
+    (void)self;
+    if (arg) {
+        const char *c = (*env)->GetStringUTFChars(env, arg, NULL);
+        if (c) {
+            logarg("disableCosmetic", c);
+            char type[64];
+            parse_any_type(c, type, sizeof(type));
+            int id = parse_first_id(c);
+            if (id >= 0)
+                equip_remove(id, type[0] ? type : NULL);
+            else if (type[0])
+                equip_remove_type(type);
+            (*env)->ReleaseStringUTFChars(env, arg, c);
+        }
+    }
+    logmsg("disableCosmetic -> saved");
+    return (*env)->NewStringUTF(env, SUCCESS_JSON);
+}
+
+/* enable/disable a batch: the bulk args carry ids but no types. */
+static void bulk_apply(JNIEnv *env, jstring arg, int add)
+{
+    if (!arg)
+        return;
+    const char *c = (*env)->GetStringUTFChars(env, arg, NULL);
+    if (!c)
+        return;
+    logarg(add ? "enableBulk" : "disableBulk", c);
+
+    const char *p = c;
+    while ((p = strstr(p, "\"cosmeticId\""))) {
+        p += 12;
+        while (*p && (*p == ':' || *p == ' ' || *p == '"'))
+            p++;
+        int id = atoi(p);
+        if (add)
+            equip_add(id, NULL);
+        else
+            equip_remove(id, NULL);
+    }
+    (*env)->ReleaseStringUTFChars(env, arg, c);
+}
+
+static jstring JNICALL h_enableBulk(JNIEnv *env, jobject self, jstring arg)
+{
+    (void)self;
+    bulk_apply(env, arg, 1);
+    logmsg("enableCosmeticsBulk -> saved");
+    return (*env)->NewStringUTF(env, SUCCESS_JSON);
+}
+
+static jstring JNICALL h_disableBulk(JNIEnv *env, jobject self, jstring arg)
+{
+    (void)self;
+    bulk_apply(env, arg, 0);
+    logmsg("disableCosmeticBulk -> saved");
+    return (*env)->NewStringUTF(env, SUCCESS_JSON);
+}
+
+/*
+ * updateCosmetic: save the per-cosmetic setting locally and answer success. We
+ * must NOT pass it through: the server rejects premium cosmetic updates we
+ * aren't entitled to, which pops a "Failed to update..." / rate-limit warning
+ * and makes the client revert the change. Returning success (like the equip
+ * hooks) lets the client apply it live; our injection into getAvailableCosmetics
+ * restores it on the next launch.
+ */
+static jstring JNICALL h_update(JNIEnv *env, jobject self, jstring arg)
+{
+    (void)self;
+    if (arg) {
+        const char *c = (*env)->GetStringUTFChars(env, arg, NULL);
+        if (c) {
+            logarg("updateCosmetic", c);
+            settings_save(c);
+            logmsg("updateCosmetic -> settings saved (local)");
+            (*env)->ReleaseStringUTFChars(env, arg, c);
+        }
+    }
+    return (*env)->NewStringUTF(env, SUCCESS_JSON);
+}
+
+/* ========================================================================== */
+/*  Agent setup                                                               */
+/* ========================================================================== */
+
+/*
+ * NativeMethodBind fires when a native method is about to be bound to its C
+ * implementation. For each cosmetic method we care about, save the original
+ * (*addr) and redirect the binding (*new_addr) to our hook.
+ */
+static void JNICALL OnBind(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
+                           jmethodID method, void *addr, void **new_addr)
+{
+    (void)jni; (void)thread;
+    char *name = NULL, *sig = NULL;
+
+    if ((*jvmti)->GetMethodName(jvmti, method, &name, &sig, NULL) == JVMTI_ERROR_NONE && name) {
+        int hit = 1;
+        if      (!strcmp(name, "getAvailableCosmetics")) { o_getAvail    = (fn_string_to_string)addr; *new_addr = (void *)&h_getAvail;    }
+        else if (!strcmp(name, "getStoreItems"))         { o_getStore    = (fn_void_to_string)addr;    *new_addr = (void *)&h_getStore;    }
+        else if (!strcmp(name, "getWebPermissions"))     { o_webperm     = (fn_void_to_string)addr;    *new_addr = (void *)&h_webperm;     }
+        else if (!strcmp(name, "enableCosmetic"))        { o_enable      = (fn_string_to_string)addr; *new_addr = (void *)&h_enable;      }
+        else if (!strcmp(name, "disableCosmetic"))       { o_disable     = (fn_string_to_string)addr; *new_addr = (void *)&h_disable;     }
+        else if (!strcmp(name, "updateCosmetic"))        { o_update      = (fn_string_to_string)addr; *new_addr = (void *)&h_update;      }
+        else if (!strcmp(name, "enableCosmeticsBulk"))   { o_enableBulk  = (fn_string_to_string)addr; *new_addr = (void *)&h_enableBulk;  }
+        else if (!strcmp(name, "disableCosmeticBulk"))   { o_disableBulk = (fn_string_to_string)addr; *new_addr = (void *)&h_disableBulk; }
+        else                                               hit = 0;
+
+        if (hit) {
+            char b[160];
+            snprintf(b, sizeof(b), "hooked %s", name);
+            logmsg(b);
+        }
+    }
+
+    if (name) (*jvmti)->Deallocate(jvmti, (unsigned char *)name);
+    if (sig)  (*jvmti)->Deallocate(jvmti, (unsigned char *)sig);
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved)
+{
+    (void)reserved;
+
+    strncpy(g_dir, (options && options[0]) ? options : "C:\\badlion-probe", sizeof(g_dir) - 1);
+    CreateDirectoryA(g_dir, NULL);
     InitializeCriticalSection(&g_lock);
-    load_catalog_file(); load_full_file(); load_fullstore_file(); equip_load(); settings_load();
-    { char b[224]; snprintf(b,sizeof(b),"unlock agent loaded (catalog %s, full-catalog %s, full-store %s, %d equipped, %d settings restored)", g_catalog?"preloaded":"none", g_full?"loaded":"none", g_fullstore?"loaded":"none", g_equip_n, g_set_n); logmsg(b); }
-    if((*vm)->GetEnv(vm,(void**)&g_jvmti,JVMTI_VERSION_1_2)!=JNI_OK||!g_jvmti){logmsg("GetEnv failed");return JNI_OK;}
-    jvmtiCapabilities c; memset(&c,0,sizeof(c)); c.can_generate_native_method_bind_events=1;
-    if((*g_jvmti)->AddCapabilities(g_jvmti,&c)!=JVMTI_ERROR_NONE){logmsg("AddCaps failed");return JNI_OK;}
-    jvmtiEventCallbacks cb; memset(&cb,0,sizeof(cb)); cb.NativeMethodBind=&OnBind;
-    (*g_jvmti)->SetEventCallbacks(g_jvmti,&cb,sizeof(cb));
-    (*g_jvmti)->SetEventNotificationMode(g_jvmti,JVMTI_ENABLE,JVMTI_EVENT_NATIVE_METHOD_BIND,NULL);
+
+    /* restore saved state */
+    load_catalog_file();
+    load_full_file();
+    load_fullstore_file();
+    equip_load();
+    settings_load();
+    {
+        char b[224];
+        snprintf(b, sizeof(b),
+                 "unlock agent loaded (catalog %s, full-catalog %s, full-store %s, "
+                 "%d equipped, %d settings restored)",
+                 g_catalog ? "preloaded" : "none",
+                 g_full    ? "loaded"    : "none",
+                 g_fullstore ? "loaded"  : "none",
+                 g_equip_n, g_set_n);
+        logmsg(b);
+    }
+
+    /* arm the NativeMethodBind hook */
+    if ((*vm)->GetEnv(vm, (void **)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
+        logmsg("GetEnv failed");
+        return JNI_OK;
+    }
+    jvmtiCapabilities caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.can_generate_native_method_bind_events = 1;
+    if ((*g_jvmti)->AddCapabilities(g_jvmti, &caps) != JVMTI_ERROR_NONE) {
+        logmsg("AddCaps failed");
+        return JNI_OK;
+    }
+    jvmtiEventCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.NativeMethodBind = &OnBind;
+    (*g_jvmti)->SetEventCallbacks(g_jvmti, &cb, sizeof(cb));
+    (*g_jvmti)->SetEventNotificationMode(g_jvmti, JVMTI_ENABLE,
+                                         JVMTI_EVENT_NATIVE_METHOD_BIND, NULL);
     logmsg("armed");
     return JNI_OK;
 }
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*vm){(void)vm;}
+
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM *vm)
+{
+    (void)vm;
+}
