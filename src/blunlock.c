@@ -21,9 +21,14 @@
  *                            reject it and the client revert the change).
  *   - getWebPermissions    : add the Premium+ permission strings.
  *
+ * The full catalog (every cosmetic the client can render) is built in-process
+ * from the game's own blc/cosmetics/cosmetics.json on the first hook, so there
+ * is no offline prep step; pre-built fullcatalog.json / fullstore.json in the
+ * data dir are only a fallback.
+ *
  * All state is local to this machine, under the agent's data dir (the option
- * string, default C:\badlion-probe): equipped.txt, settings\*.json, and the
- * three catalog files (catalog.json, fullcatalog.json, fullstore.json).
+ * string, default C:\badlion-probe): equipped.txt and settings\*.json (plus the
+ * optional catalog.json baseline and the fallback catalogs above).
  *
  * A note on names: the client is ProGuard-obfuscated, so where a comment names
  * a game class it uses the obfuscated name (e.g. `aBQ` = a Cosmetic object,
@@ -723,6 +728,172 @@ static char *setting_extra_for(int id, const char *type)
 }
 
 /* ========================================================================== */
+/*  Building the full catalog from the game's own cosmetics.json              */
+/* ========================================================================== */
+
+/* The cosmetic types that are safe to inject: every one the live store API
+ * returns, plus the nametag types seen as aMD enum constants. A type outside
+ * this set could be an enum value the client's deserializer rejects, which
+ * would break the whole getAvailableCosmetics parse, so we leave those out. */
+static int type_is_safe(const char *type)
+{
+    static const char *SAFE[] = {
+        "WINGS", "BANDANA", "SHIELD", "CAPE", "PET", "SWORD", "HAT", "SPRAY", "BOW",
+        "EYES", "MOUTH", "TAIL", "MASK", "EARS", "NECK", "BACK", "AURA",
+        "INSIDER_NAMETAG_ICON", "INSIDER_NAMETAG_BORDER", "BLC_NAMETAG_ICON", NULL
+    };
+    int i;
+    for (i = 0; SAFE[i]; i++)
+        if (!strcmp(SAFE[i], type))
+            return 1;
+    return 0;
+}
+
+/* Copy "name":"<value>" from the object arr[os..oe) verbatim (keeping the
+ * source's own escaping, so the result stays valid JSON). Falls back to "item". */
+static void extract_name(const char *arr, size_t os, size_t oe, char *out, size_t out_sz)
+{
+    const char *key = "\"name\":\"";
+    size_t kl = strlen(key);
+    size_t i;
+    for (i = os; i + kl <= oe; i++) {
+        if (memcmp(arr + i, key, kl) == 0) {
+            i += kl;
+            size_t j = 0;
+            int esc = 0;
+            while (i < oe && j < out_sz - 1) {
+                char c = arr[i];
+                if (esc)       { out[j++] = c; esc = 0; i++; continue; }
+                if (c == '\\') { out[j++] = c; esc = 1; i++; continue; }
+                if (c == '"')  break;
+                out[j++] = c;
+                i++;
+            }
+            out[j] = 0;
+            return;
+        }
+    }
+    snprintf(out, out_sz, "item");
+}
+
+/*
+ * Parse the game's own blc/cosmetics/cosmetics.json -- shape
+ *   {"registeredCosmetics":{"CAPE":[{cosmeticId,name,...},...],"EYES":[...],...}}
+ * -- and build the two catalogs the agent needs as fresh malloc'd strings:
+ *   *out_full  : getAvailableCosmetics-shaped ("own everything")
+ *   *out_store : getStoreItems-shaped (so the client registers every item)
+ * keeping only the safe types. This is the in-process equivalent of
+ * tools/build_fullcatalog.py, so the player needs no offline prep.
+ */
+static void build_catalogs_from_json(const char *js, char **out_full, char **out_store)
+{
+    *out_full = NULL;
+    *out_store = NULL;
+
+    const char *rc = strstr(js, "\"registeredCosmetics\"");
+    if (!rc)
+        return;
+    const char *open = strchr(rc, '{');
+    if (!open)
+        return;
+
+    size_t jl = strlen(js);
+    size_t end = jl;   /* the member loop stops at the registeredCosmetics '}' */
+    /* Our output items are smaller than the source items, so the source length
+     * (plus slack) is a safe upper bound for each buffer. */
+    char *full  = malloc(jl + 65536);
+    char *store = malloc(jl + 65536);
+    if (!full || !store) {
+        free(full);
+        free(store);
+        return;
+    }
+
+    size_t fo = (size_t)sprintf(full,  "{\"cosmetics\":[");
+    size_t so = (size_t)sprintf(store, "{\"cosmetics\":[");
+    int first = 1;
+    int product_id = 900000;   /* synthetic, above Badlion's real product-id range */
+
+    /* Walk the "TYPE":[ ... ] members of the registeredCosmetics object. */
+    size_t p = (size_t)(open - js) + 1;
+    while (p < end) {
+        while (p < end && (js[p] == ' ' || js[p] == ',' ||
+                           js[p] == '\n' || js[p] == '\r' || js[p] == '\t'))
+            p++;
+        if (p >= end || js[p] == '}' || js[p] != '"')
+            break;
+
+        /* member key = cosmetic type */
+        p++;
+        char type[64];
+        size_t ti = 0;
+        while (p < end && js[p] != '"' && ti < sizeof(type) - 1)
+            type[ti++] = js[p++];
+        type[ti] = 0;
+        if (p < end) p++;                           /* closing '"' */
+        while (p < end && (js[p] == ' ' || js[p] == ':'))
+            p++;
+        if (p >= end || js[p] != '[')               /* value should be an array */
+            break;
+
+        /* find the array bounds, [p .. q] */
+        size_t astart = p;
+        int depth = 0, in_str = 0, esc = 0;
+        size_t q = p;
+        for (; q < end; q++) {
+            char c = js[q];
+            if (in_str) {
+                if (esc)            esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"')  in_str = 0;
+            } else {
+                if (c == '"')       in_str = 1;
+                else if (c == '[')  depth++;
+                else if (c == ']') { depth--; if (depth == 0) break; }
+            }
+        }
+        size_t aend = q;                            /* index of ']' */
+
+        if (type_is_safe(type)) {
+            /* category = type lowercased */
+            char cat[64];
+            size_t k;
+            for (k = 0; type[k] && k < sizeof(cat) - 1; k++)
+                cat[k] = (type[k] >= 'A' && type[k] <= 'Z') ? (char)(type[k] + 32) : type[k];
+            cat[k] = 0;
+
+            size_t ipos = astart + 1, ios, ioe;
+            while (next_object(js, aend, &ipos, &ios, &ioe)) {
+                int id = obj_id(js, ios, ioe);
+                if (id < 0)
+                    continue;
+                char name[256];
+                extract_name(js, ios, ioe, name, sizeof(name));
+
+                if (!first) { full[fo++] = ','; store[so++] = ','; }
+                first = 0;
+
+                fo += (size_t)sprintf(full + fo,
+                    "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{},"
+                    "\"active\":false,\"globalData\":{},\"sourceData\":{\"source\":\"BLD3\"}}",
+                    id, type);
+                so += (size_t)sprintf(store + so,
+                    "{\"cosmeticId\":%d,\"cosmeticType\":\"%s\",\"cosmeticData\":{\"hot_cosmetic\":false},"
+                    "\"product_id\":%d,\"name\":\"%s\",\"price\":0,\"category\":\"%s\"}",
+                    id, type, product_id++, name, cat);
+            }
+        }
+
+        p = aend + 1;   /* past ']' */
+    }
+
+    fo += (size_t)sprintf(full + fo,  "]}");
+    so += (size_t)sprintf(store + so, "],\"latestProductIds\":[]}");
+    *out_full = full;
+    *out_store = store;
+}
+
+/* ========================================================================== */
 /*  Building the merged getAvailableCosmetics response                        */
 /* ========================================================================== */
 
@@ -1095,6 +1266,106 @@ static int catalog_type_of(int id, char *out, size_t out_sz)
 /* ========================================================================== */
 
 /*
+ * Read a resource (e.g. "blc/cosmetics/cosmetics.json") from the game's OWN
+ * class loader -- the one that can see the data jars -- into a fresh C string.
+ * `self` is any object loaded by that loader (the Wrapper instance). Uses only
+ * standard Java APIs (Class.getClassLoader, ClassLoader.getResourceAsStream,
+ * InputStream.readAllBytes), so no obfuscated names are involved.
+ */
+static char *read_game_resource(JNIEnv *env, jobject self, const char *res_name)
+{
+    char *result = NULL;
+    if ((*env)->PushLocalFrame(env, 16) != 0)
+        return NULL;
+    do {
+        jclass self_cls  = (*env)->GetObjectClass(env, self);
+        jclass class_cls = (*env)->FindClass(env, "java/lang/Class");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
+
+        jmethodID m_get_loader = (*env)->GetMethodID(env, class_cls, "getClassLoader",
+                                                     "()Ljava/lang/ClassLoader;");
+        if (!m_get_loader) break;
+        jobject loader = (*env)->CallObjectMethod(env, self_cls, m_get_loader);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
+        if (!loader) break;
+
+        jclass loader_cls = (*env)->GetObjectClass(env, loader);
+        jmethodID m_get_res = (*env)->GetMethodID(env, loader_cls, "getResourceAsStream",
+                                                  "(Ljava/lang/String;)Ljava/io/InputStream;");
+        if (!m_get_res) break;
+        jstring jname = (*env)->NewStringUTF(env, res_name);
+        jobject stream = (*env)->CallObjectMethod(env, loader, m_get_res, jname);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
+        if (!stream) break;
+
+        jclass is_cls = (*env)->GetObjectClass(env, stream);
+        jmethodID m_read = (*env)->GetMethodID(env, is_cls, "readAllBytes", "()[B");
+        if (!m_read) { (*env)->ExceptionClear(env); break; }
+        jbyteArray bytes = (jbyteArray)(*env)->CallObjectMethod(env, stream, m_read);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bytes = NULL; }
+
+        jmethodID m_close = (*env)->GetMethodID(env, is_cls, "close", "()V");
+        if (m_close) {
+            (*env)->CallVoidMethod(env, stream, m_close);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+
+        if (bytes) {
+            jsize n = (*env)->GetArrayLength(env, bytes);
+            result = malloc((size_t)n + 1);
+            if (result) {
+                (*env)->GetByteArrayRegion(env, bytes, 0, n, (jbyte *)result);
+                result[n] = 0;
+            }
+        }
+    } while (0);
+    (*env)->PopLocalFrame(env, NULL);
+    return result;
+}
+
+/*
+ * Build g_full / g_fullstore from the game's own cosmetics.json once, replacing
+ * anything loaded from disk, so the player never has to pre-build those files.
+ * Runs on the first getStoreItems / getAvailableCosmetics call (a game thread
+ * whose class loader can see the data jars).
+ */
+static volatile LONG g_catalogs_built = 0;
+static void ensure_catalogs(JNIEnv *env, jobject self)
+{
+    if (g_catalogs_built)
+        return;
+    if (InterlockedExchange(&g_catalogs_built, 1) != 0)
+        return;   /* another thread got here first */
+
+    char *js = read_game_resource(env, self, "blc/cosmetics/cosmetics.json");
+    if (!js)
+        js = read_game_resource(env, self, "assets/minecraft/blc/cosmetics/cosmetics.json");
+    if (!js) {
+        logmsg("catalog: could not read cosmetics.json (using pre-built files if present)");
+        return;
+    }
+
+    char *full = NULL, *store = NULL;
+    build_catalogs_from_json(js, &full, &store);
+    free(js);
+
+    if (full && store) {
+        EnterCriticalSection(&g_lock);
+        free(g_full);      g_full = full;
+        free(g_fullstore); g_fullstore = store;
+        LeaveCriticalSection(&g_lock);
+        char b[128];
+        snprintf(b, sizeof(b), "catalog: built from cosmetics.json (full %zuB, store %zuB)",
+                 strlen(full), strlen(store));
+        logmsg(b);
+    } else {
+        free(full);
+        free(store);
+        logmsg("catalog: build from cosmetics.json failed");
+    }
+}
+
+/*
  * getStoreItems: append our full local catalog to the real result, deduped by
  * (id,type), preserving latestProductIds. The client only applies a cosmetic's
  * saved settings for items it *registered* from getStoreItems, so registering
@@ -1163,6 +1434,7 @@ static char *build_store_merged(const char *orig)
 
 static jstring JNICALL h_getStore(JNIEnv *env, jobject self)
 {
+    ensure_catalogs(env, self);
     jstring r = o_getStore ? o_getStore(env, self) : NULL;
     if (r) {
         const char *c = (*env)->GetStringUTFChars(env, r, NULL);
@@ -1307,6 +1579,7 @@ static jstring JNICALL h_webperm(JNIEnv *env, jobject self)
 static jstring JNICALL h_getAvail(JNIEnv *env, jobject self, jstring arg)
 {
     grant_premium(env, self);
+    ensure_catalogs(env, self);   /* backstop if getStoreItems hasn't run yet */
 
     /* refresh the real owned list, so genuinely-owned items keep their data */
     if (o_getAvail) {
