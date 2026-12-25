@@ -84,7 +84,8 @@ if not exist "%LUNAR_EXE%" (
     pause
     exit /b 1
 )
-set "JAVA_TOOL_OPTIONS=-agentpath:%DLL%"
+rem quoted, or a space in the path (a Windows user name) splits the option and Java refuses to start
+set JAVA_TOOL_OPTIONS=-agentpath:"%DLL%"
 echo [badlion] starting Lunar with %JAVA_TOOL_OPTIONS%
 start "" "%LUNAR_EXE%"
 endlocal
