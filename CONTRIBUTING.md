@@ -67,6 +67,37 @@ works; `build.ps1` defaults to the one Badlion bundles at
 MSVC setup), otherwise it finds Visual Studio with `vswhere` and loads
 `vcvars64.bat`.
 
+### Testing
+
+```powershell
+./test.ps1                                  # needs MSVC and a JDK 21, like the build
+./test.ps1 -Coverage -Llvm <llvm>\bin       # measured with clang instead
+```
+
+It runs, in well under a minute:
+
+- **Unit tests** (`tests/unit`) of the agent's C functions: the JSON scanning, the equipped set, settings, the catalog
+  and the merged answers. They're built with AddressSanitizer, so a write past a buffer fails them.
+- **The agent in a real JVM** (`tests/agent`): `blunlock.dll`, loaded through `JAVA_TOOL_OPTIONS` as in the game,
+  against a fake `net.badlion.client.Wrapper` whose native methods ask a fake server. Each scenario is one launch: a
+  first one that equips and sets things, a second one that has to restore them, a server that refuses or throws, a
+  client without `cosmetics.json` or without the fields the agent expects, and one without the agent, to prove the
+  fake says no on its own. The JVM runs with `-Xcheck:jni`, and a misused JNI call fails the test.
+
+Results are in `tests/out`. CI runs both on every pull request; the Tests and Coverage checks show the results.
+
+The fake can't tell you that Badlion still has these methods and shapes, and CI can't start the real client: its
+classes only decrypt under Badlion's own launcher, signed in to an account. So before a release, and after a Badlion
+update, check it on your machine:
+
+```powershell
+./build.ps1
+./check-game.ps1   # starts Lunar with your build; start Badlion from it
+```
+
+It reads `_unlock.log` while the game starts and says whether the agent hooked the client, built the catalog and
+restored what you wore. Whether a cosmetic looks right is still yours to see.
+
 ### Running it in game
 
 Fully quit Lunar first, so the whole chain (Lunar → Badlion launcher → `javaw`)
@@ -118,8 +149,8 @@ shipped DLL.
 ### Releasing
 
 Write the release notes in `.github/release-notes/v<version>.md` (in [the pattern every release follows](https://github.com/prometheusreengineering/.github/blob/main/RELEASE_NOTES.md)),
-commit, then push a tag like `v1.1.0`. The release workflow builds
-`blunlock.dll` on a Windows runner against a Temurin JDK and creates the GitHub
+run `./check-game.ps1`, commit, then push a tag like `v1.1.0`. The release workflow builds
+`blunlock.dll` on a Windows runner against a Temurin JDK, tests it and creates the GitHub
 release with the DLL attached and those notes (GitHub's generated ones if the
 file is missing). `launch.bat` takes the latest release's `blunlock.dll`, so a
 release has exactly that one asset, named `blunlock.dll`.
