@@ -591,7 +591,7 @@ static int find_cosmetics_array(const char *s, size_t *arr_start, size_t *arr_en
 }
 
 /* Find the next top-level {object} in arr[*pos .. len). On success sets
- * *obj_start/*obj_end to its brace bounds and advances *pos past it. */
+ * *obj_start and *obj_end to its brace bounds and advances *pos past it. */
 static int next_object(const char *arr, size_t len, size_t *pos,
                        size_t *obj_start, size_t *obj_end)
 {
@@ -1396,6 +1396,19 @@ static int catalog_type_of(int id, char *out, size_t out_sz)
 /*  Native-method hooks                                                       */
 /* ========================================================================== */
 
+/* Did the call before this throw? Clears the exception and logs it, so we can go
+ * on: almost no JNI call may be made while one is pending. */
+static int threw(JNIEnv *env, const char *what)
+{
+    if (!(*env)->ExceptionCheck(env))
+        return 0;
+    (*env)->ExceptionClear(env);
+    char b[96];
+    snprintf(b, sizeof(b), "%s threw, ignored", what);
+    logmsg(b);
+    return 1;
+}
+
 /*
  * Read a resource (e.g. "blc/cosmetics/cosmetics.json") from the game's OWN
  * class loader -- the one that can see the data jars -- into a fresh C string.
@@ -1567,6 +1580,8 @@ static jstring JNICALL h_getStore(JNIEnv *env, jobject self)
 {
     ensure_catalogs(env, self);
     jstring r = o_getStore ? o_getStore(env, self) : NULL;
+    if ((*env)->ExceptionCheck(env))
+        return NULL;   /* the client's to handle, as without us */
     if (r) {
         const char *c = (*env)->GetStringUTFChars(env, r, NULL);
         if (c) {
@@ -1628,9 +1643,11 @@ static void grant_premium(JNIEnv *env, jobject w)
         for (i = 0; i < 2; i++) {
             jstring js = (*env)->NewStringUTF(env, perms[i]);
             if (js) {
-                if (!(*env)->CallBooleanMethod(env, list, m_has, js))
+                jboolean has = (*env)->CallBooleanMethod(env, list, m_has, js);
+                if (!threw(env, "permissions.contains") && !has) {
                     (*env)->CallBooleanMethod(env, list, m_add, js);
-                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                    threw(env, "permissions.add");
+                }
                 (*env)->DeleteLocalRef(env, js);
             }
         }
@@ -1666,6 +1683,8 @@ static jstring JNICALL h_webperm(JNIEnv *env, jobject self)
     }
 
     jstring r = o_webperm ? o_webperm(env, self) : NULL;
+    if (threw(env, "getWebPermissions"))
+        r = NULL;
     char *out = NULL;
     const char *ADD = "\"insider\",\"premiumplus\"";
 
@@ -1715,7 +1734,7 @@ static jstring JNICALL h_getAvail(JNIEnv *env, jobject self, jstring arg)
     /* refresh the real owned list, so genuinely-owned items keep their data */
     if (o_getAvail) {
         jstring rv = o_getAvail(env, self, arg);
-        if (rv) {
+        if (!threw(env, "getAvailableCosmetics") && rv) {
             const char *c = (*env)->GetStringUTFChars(env, rv, NULL);
             if (c) {
                 cache_real(c);
@@ -1730,7 +1749,7 @@ static jstring JNICALL h_getAvail(JNIEnv *env, jobject self, jstring arg)
     LeaveCriticalSection(&g_lock);
     if (!have_catalog && o_getStore) {
         jstring st = o_getStore(env, self);
-        if (st) {
+        if (!threw(env, "getStoreItems") && st) {
             const char *c = (*env)->GetStringUTFChars(env, st, NULL);
             if (c) {
                 cache_catalog(c);
