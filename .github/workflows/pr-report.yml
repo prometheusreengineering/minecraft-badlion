@@ -1,0 +1,28 @@
+name: Report
+
+# Puts each "Tests" run's results where GitHub shows them: the Tests and Coverage checks, the badges and a
+# Discord embed. The work is in prometheusreengineering/.github's report.yml, which never checks
+# out this repository. GitHub runs a workflow_run workflow only from the default branch.
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: report-${{ github.event.workflow_run.id }}
+
+jobs:
+  report:
+    permissions:
+      actions: read
+      checks: write
+      contents: write
+      issues: write
+      pull-requests: read
+    uses: prometheusreengineering/.github/.github/workflows/report.yml@v1
+    with:
+      workflow: Tests
+    secrets: inherit

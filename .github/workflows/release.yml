@@ -2,12 +2,13 @@ name: Release
 
 # Push a tag like v1.1.0 to:
 #   1. build blunlock.dll on a Windows runner (MSVC, against a Temurin JDK's headers),
-#   2. create a GitHub release with the DLL and launch.bat attached and .github/release-notes/<tag>.md as its notes
+#   2. test that DLL (test.ps1), so a failing build releases nothing,
+#   3. create a GitHub release with the DLL and launch.bat attached and .github/release-notes/<tag>.md as its notes
 #      (GitHub's generated notes when there's no such file).
 # launch.bat is the self-updating launcher players download; it pulls the latest release's blunlock.dll on each launch.
 # Run again, an existing release gets the file again.
 #
-# Unlike the Mixin patches there is no Maven build or test step: this is a native agent, and in-game testing is manual.
+# Checking it in the real client (check-game.ps1) is manual: do it before pushing the tag.
 
 on:
   push:
@@ -41,6 +42,10 @@ jobs:
       - name: Build blunlock.dll
         shell: pwsh
         run: ./build.ps1 -Jdk "$env:JAVA_HOME" -Out blunlock.dll
+
+      - name: Test it
+        shell: powershell
+        run: ./test.ps1 -Jdk $env:JAVA_HOME -Dll blunlock.dll
 
       - name: GitHub release
         shell: bash
