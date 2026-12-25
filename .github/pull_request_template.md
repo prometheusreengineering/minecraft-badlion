@@ -6,13 +6,14 @@
 
 ## How it was tested
 
-<!-- There's no test suite: this is a native agent. Say what you checked in game, on which Badlion build and Minecraft
-version, and attach the relevant `_unlock.log` lines. -->
+<!-- CI runs `./test.ps1`, but never the real client. Say what you checked in game (`./check-game.ps1` and by eye), on
+which Badlion build and Minecraft version, and attach the relevant `_unlock.log` lines. -->
 
 ## Checklist
 
 - [ ] `./build.ps1` builds `blunlock.dll` without warnings.
-- [ ] I tested it in game and said what I checked (in-game testing is the only check there is).
+- [ ] `./test.ps1` passes, with a test for what this changes.
+- [ ] I tested it in game and said what I checked (CI can't start Badlion).
 - [ ] New JNI calls are guarded (`ExceptionCheck`/`ExceptionClear`, null checks) and degrade quietly — the agent
       never crashes the game.
 - [ ] I hook native methods by name and don't hardcode obfuscated `net.badlion.*` class names.
