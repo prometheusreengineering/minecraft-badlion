@@ -1,0 +1,8 @@
+{"registeredCosmetics":{
+  "CAPE":[{"cosmeticId":1,"name":"Test \"cape\"","glow":false},{"cosmeticId":2,"name":"Ünïcode cape"}],
+  "PET":[{"cosmeticId":1,"name":"Test pet"},{"cosmeticId":53,"name":"Second pet"}],
+  "MASK":[{"cosmeticId":7,"name":"Test mask"}],
+  "HAT":[{"cosmeticId":8,"name":"Test hat"}],
+  "INSIDER_NAMETAG_ICON":[{"cosmeticId":1,"name":"Test icon"}],
+  "BOOTS":[{"cosmeticId":5,"name":"Test boots"}]
+}}
