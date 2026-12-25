@@ -773,6 +773,25 @@ static int type_is_safe(const char *type)
     return 0;
 }
 
+/* Make room for `extra` more bytes after the first `used` ones, moving *buf if it
+ * has to grow. Returns 0, leaving the buffer as it was, when memory runs out. */
+static int reserve(char **buf, size_t *cap, size_t used, size_t extra)
+{
+    if (used + extra <= *cap)
+        return 1;
+    size_t want = (used + extra) * 2;
+    char *grown = (char *)realloc(*buf, want);
+    if (!grown)
+        return 0;
+    *buf = grown;
+    *cap = want;
+    return 1;
+}
+
+/* Bytes a catalog item needs at most: its fixed text, a type (63, three times)
+ * and a name (255), with room left for the closing of the whole answer. */
+#define CATALOG_ITEM_MAX 1024
+
 /* Copy "name":"<value>" from the object arr[os..oe) verbatim (keeping the
  * source's own escaping, so the result stays valid JSON). Falls back to "item". */
 static void extract_name(const char *arr, size_t os, size_t oe, char *out, size_t out_sz)
@@ -793,6 +812,8 @@ static void extract_name(const char *arr, size_t os, size_t oe, char *out, size_
                 out[j++] = c;
                 i++;
             }
+            if (esc)
+                j--;   /* cut inside an escape: a lone backslash would eat our closing quote */
             out[j] = 0;
             return;
         }
@@ -876,10 +897,10 @@ static void build_catalogs_from_json(const char *js, char **out_full, char **out
 
     size_t jl = strlen(js);
     size_t end = jl;   /* the member loop stops at the registeredCosmetics '}' */
-    /* Our output items are smaller than the source items, so the source length
-     * (plus slack) is a safe upper bound for each buffer. */
-    char *full  = malloc(jl + 65536);
-    char *store = malloc(jl + 65536);
+    /* Our items are usually smaller than the source's, so this rarely grows. */
+    size_t full_cap = jl + 65536, store_cap = jl + 65536;
+    char *full  = malloc(full_cap);
+    char *store = malloc(store_cap);
     if (!full || !store) {
         free(full);
         free(store);
@@ -957,6 +978,10 @@ static void build_catalogs_from_json(const char *js, char **out_full, char **out
 
             char name[256];
             extract_name(js, ios, ioe, name, sizeof(name));
+
+            if (!reserve(&full, &full_cap, fo, CATALOG_ITEM_MAX) ||
+                !reserve(&store, &store_cap, so, CATALOG_ITEM_MAX))
+                continue;
 
             if (!first) { full[fo++] = ','; store[so++] = ','; }
             first = 0;
@@ -1107,14 +1132,19 @@ static int emit_has(emit_t *emit, int emit_n, int id, const char *type)
     return 0;
 }
 
+/* Bytes an emitted item needs besides its source and settings: the keys we add,
+ * the separators, and the closing of the whole response. */
+#define EMIT_SLACK 256
+
 /*
  * Emit one source object into the response, applying the shared logic: mark it
  * active (and inject its saved settings) if it is the equipped item of its type,
- * honouring one-active-per-type, and record its (id, type). Returns the new oi.
+ * honouring one-active-per-type, and record its (id, type). Grows *out to fit
+ * the item, and skips it if memory runs out. Returns the new oi.
  *
  * `activated` holds the types that already have an active item this build.
  */
-static size_t emit_from(char *out, size_t oi, const char *src, size_t obj_start, size_t obj_end,
+static size_t emit_from(char **out, size_t *cap, size_t oi, const char *src, size_t obj_start, size_t obj_end,
                         int *first, char activated[][32], int *n_activated,
                         emit_t **emit, int *emit_n, int *emit_cap)
 {
@@ -1139,11 +1169,17 @@ static size_t emit_from(char *out, size_t oi, const char *src, size_t obj_start,
         }
     }
 
+    /* the settings go in twice (globalData and cosmeticData) */
+    if (!reserve(out, cap, oi, (obj_end - obj_start) + 2 * (gdata ? strlen(gdata) : 0) + EMIT_SLACK)) {
+        free(gdata);
+        return oi;
+    }
+
     if (!*first)
-        out[oi++] = ',';
+        (*out)[oi++] = ',';
     *first = 0;
 
-    oi = put_object(out, oi, src, obj_start, obj_end, active, gdata);
+    oi = put_object(*out, oi, src, obj_start, obj_end, active, gdata);
     free(gdata);
 
     emit_record(emit, emit_n, emit_cap, id, type);
@@ -1168,11 +1204,9 @@ static char *build_merged_locked(void)
     size_t cat_len   = g_catalog ? strlen(g_catalog) : 0;
     size_t real_len  = g_real    ? strlen(g_real)    : 0;
     size_t full_len  = g_full    ? strlen(g_full)    : 0;
-    /* Slack: each equipped item may gain an injected globalData (~800B) and each
-     * saved setting may become a synthetic item (~1400B). */
-    char *out = (char *)malloc(cat_len + real_len + full_len
-                               + (size_t)g_equip_n * 800
-                               + (size_t)g_set_n * 1400 + 4096);
+    /* A first guess: settings can be any size, so every item reserves its own room. */
+    size_t cap = cat_len + real_len + full_len + 4096;
+    char *out = (char *)malloc(cap);
     if (!out)
         return NULL;
 
@@ -1198,7 +1232,7 @@ static char *build_merged_locked(void)
                 cat_ids = (int *)realloc(cat_ids, sizeof(int) * cat_cap);
             }
             cat_ids[cat_n++] = id;
-            oi = emit_from(out, oi, g_catalog, os, oe, &first,
+            oi = emit_from(&out, &cap, oi, g_catalog, os, oe, &first,
                            activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
@@ -1213,7 +1247,7 @@ static char *build_merged_locked(void)
                 if (cat_ids[i] == id) { dup = 1; break; }
             if (dup)
                 continue;
-            oi = emit_from(out, oi, g_real, os, oe, &first,
+            oi = emit_from(&out, &cap, oi, g_real, os, oe, &first,
                            activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
@@ -1260,6 +1294,10 @@ static char *build_merged_locked(void)
             char *extra = extract_extra(arg);
             if (!extra)
                 continue;
+            if (!reserve(&out, &cap, oi, strlen(extra) + sizeof(type) + EMIT_SLACK)) {
+                free(extra);
+                continue;
+            }
 
             if (!first)
                 out[oi++] = ',';
@@ -1286,7 +1324,7 @@ static char *build_merged_locked(void)
             obj_type(g_full, os, oe, type, sizeof(type));
             if (emit_has(emit, emit_n, id, type))
                 continue;
-            oi = emit_from(out, oi, g_full, os, oe, &first,
+            oi = emit_from(&out, &cap, oi, g_full, os, oe, &first,
                            activated, &n_activated, &emit, &emit_n, &emit_cap);
         }
     }
