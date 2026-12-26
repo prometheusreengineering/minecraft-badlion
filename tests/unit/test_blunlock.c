@@ -341,13 +341,24 @@ static void loading_skips_junk_and_keeps_the_last_item_of_a_type(void)
 static void the_old_id_only_file_gets_its_types_from_the_catalog(void)
 {
     g_catalog = _strdup("{\"cosmetics\":[{\"cosmeticId\":12,\"cosmeticType\":\"EARS\"}]}");
-    g_real = _strdup("{\"cosmetics\":[{\"cosmeticId\":13,\"cosmeticType\":\"TAIL\"}]}");
-    spit("equipped.txt", "12\n13\n14\n");
+    g_real = _strdup("{\"cosmetics\":[{\"cosmeticId\":13,\"cosmeticType\":\"TAIL\"},"
+                     "{\"cosmeticId\":15,\"name\":\"no type\"}]}");
+    spit("equipped.txt", "12\n13\n14\n15\n");
     equip_load();
-    CHECK(g_equip_n == 3);
+    CHECK(g_equip_n == 4);
     CHECK(equip_has(12, "EARS") && !equip_has(12, "TAIL"));
     CHECK(equip_has(13, "TAIL") && !equip_has(13, "EARS"));
     CHECK(equip_has(14, "ANYTHING"));   /* unknown id: no type to restrict it to */
+    CHECK(equip_has(15, "ANYTHING"));
+}
+
+static void a_change_that_cant_be_saved_lasts_until_the_game_closes(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\equipped.txt", g_dir);
+    make_dirs(path);   /* a folder where the file goes */
+    equip_add(1, "CAPE");
+    CHECK(equip_has(1, "CAPE"));
 }
 
 static void nothing_saved_yet_loads_nothing(void)
@@ -438,6 +449,19 @@ static void settings_of_the_id_win_over_settings_of_the_type(void)
     set_mem_put("{\"cosmetic\":6,\"type\":\"HAT\",\"extra_data\":{}}");
     extra = setting_extra_for(6, "HAT");
     CHECK_STR(extra, "{}");
+    free(extra);
+}
+
+static void a_setting_that_cant_be_read_is_skipped(void)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\settings\\folder.json", g_dir);
+    make_dirs(path);
+    spit("settings\\id_6__HAT.json", "{\"cosmetic\":6,\"type\":\"HAT\",\"extra_data\":{\"color\":3}}");
+    settings_load();
+    CHECK(g_set_n == 1);
+    char *extra = setting_extra_for(6, "HAT");
+    CHECK_STR(extra, "{\"color\":3}");
     free(extra);
 }
 
@@ -674,6 +698,14 @@ static void only_the_equipped_item_of_a_type_is_active(void)
     free(r);
 }
 
+static void an_active_flag_of_another_shape_is_left_alone(void)
+{
+    g_catalog = _strdup("{\"cosmetics\":[{\"cosmeticId\":1,\"active\":null,\"cosmeticType\":\"CAPE\"}]}");
+    char *r = build_merged_locked();
+    CHECK_STR(r, "{\"cosmetics\":[{\"cosmeticId\":1,\"active\":null,\"cosmeticType\":\"CAPE\"}]}");
+    free(r);
+}
+
 static void saved_settings_go_into_global_and_cosmetic_data(void)
 {
     char item[1024];
@@ -809,6 +841,7 @@ static const test_t TESTS[] = {
     T(equipped_items_survive_a_restart),
     T(loading_skips_junk_and_keeps_the_last_item_of_a_type),
     T(the_old_id_only_file_gets_its_types_from_the_catalog),
+    T(a_change_that_cant_be_saved_lasts_until_the_game_closes),
     T(nothing_saved_yet_loads_nothing),
     T(settings_are_keyed_by_id_and_type),
     T(settings_of_one_type_never_overwrite_anothers),
@@ -816,6 +849,7 @@ static const test_t TESTS[] = {
     T(saving_removes_the_old_id_only_file),
     T(extra_data_is_cut_out_whole),
     T(settings_of_the_id_win_over_settings_of_the_type),
+    T(a_setting_that_cant_be_read_is_skipped),
     T(the_cosmetics_array_is_found_past_brackets_in_strings),
     T(objects_are_walked_past_braces_in_strings),
     T(a_type_longer_than_its_buffer_is_cut),
@@ -832,6 +866,7 @@ static const test_t TESTS[] = {
     T(without_any_catalog_there_is_no_answer),
     T(the_answer_has_store_owned_and_full_catalog_items_once),
     T(only_the_equipped_item_of_a_type_is_active),
+    T(an_active_flag_of_another_shape_is_left_alone),
     T(saved_settings_go_into_global_and_cosmetic_data),
     T(saved_nametags_become_items_of_their_own),
     T(large_settings_fit_the_answer),

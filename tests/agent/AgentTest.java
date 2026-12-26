@@ -223,6 +223,10 @@ public final class AgentTest {
             equal(null, wrapper.getStoreItems());
             check(wrapper.getWebPermissions().contains("premiumplus"));
         });
+        tests.put("the store is asked again once the server answers", () -> {
+            FakeServer.answers.put("getStoreItems", STORE);
+            equal("Store cape", only(available(), 1, "CAPE").get("name"));
+        });
     }
 
     private void serverThrows() {
