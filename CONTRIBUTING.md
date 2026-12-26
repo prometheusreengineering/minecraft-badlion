@@ -151,9 +151,9 @@ shipped DLL.
 Write the release notes in `.github/release-notes/v<version>.md` (in [the pattern every release follows](https://github.com/prometheusreengineering/.github/blob/main/RELEASE_NOTES.md)),
 run `./check-game.ps1`, commit, then push a tag like `v1.1.0`. The release workflow builds
 `blunlock.dll` on a Windows runner against a Temurin JDK, tests it and creates the GitHub
-release with the DLL attached and those notes (GitHub's generated ones if the
-file is missing). `launch.bat` takes the latest release's `blunlock.dll`, so a
-release has exactly that one asset, named `blunlock.dll`.
+release with `blunlock.dll`, `launch.bat` and those notes (GitHub's generated
+ones if the file is missing). `launch.bat` takes the latest release's
+`blunlock.dll`, so keep that name.
 
 ### AI
 
